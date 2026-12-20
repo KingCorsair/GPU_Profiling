@@ -290,3 +290,147 @@ test('non-API paths use optional static assets while unknown live API paths stay
   assert.equal((await handleLiveRequest(new Request('https://demo.example.com/api/live/unknown'), f.env)).status, 404);
   assert.equal(assets, 1);
 });
+
+function runpodFixture(local = true) {
+  const f = fixture(local);
+  delete f.env.MODEL_UPSTREAM_URL;
+  delete f.env.MODAL_KEY;
+  delete f.env.MODAL_SECRET;
+  Object.assign(f.env, { MODEL_PROVIDER: 'runpod', RUNPOD_ENDPOINT_ID: 'test-123', RUNPOD_API_KEY: 'secret-runpod' });
+  return f;
+}
+
+test('RunPod is explicit, with a fixed host, a server-only key and the same public protections', async () => {
+  for (const overrides of [
+    { MODEL_PROVIDER: 'other' }, { RUNPOD_ENDPOINT_ID: '../other' }, { RUNPOD_ENDPOINT_ID: 'a.b/?query' },
+    { RUNPOD_API_KEY: '' }, { RUNPOD_API_KEY: 'a\nb' }, { MODEL_UPSTREAM_URL: 'https://other.example' },
+    { LOCAL_DEVELOPMENT: 'true' }, { TURNSTILE_SECRET: '' },
+  ]) {
+    const f = runpodFixture(false);
+    Object.assign(f.env, overrides);
+    assert.equal(await code(await f.send('config')), 'gateway_unavailable');
+    assert.equal(f.calls.length, 0);
+  }
+  const f = runpodFixture(false);
+  const config = await f.send('config');
+  assert.equal(config.status, 200);
+  const body = await config.text();
+  assert.equal(JSON.parse(body).provider, 'runpod');
+  assert.doesNotMatch(body, /test-123|secret-runpod|api\.runpod\.ai/);
+  const cookie = await f.cookie();
+  assert.equal(await code(await f.send('warmup', { request_id: crypto.randomUUID() }, cookie)), 'verification_required');
+  assert.equal(f.calls.length, 0);
+  f.replaceFetch(async url => url.includes('siteverify')
+    ? Response.json({ success: true, hostname: 'demo.example.com', action: 'live-demo' })
+    : Response.json({ id: 'job_1', status: 'COMPLETED', output: model }));
+  assert.deepEqual(await (await f.post('warmup', { request_id: crypto.randomUUID() }, cookie)).json(), model);
+  assert.equal(new Headers(f.calls[0].init?.headers).has('authorization'), false);
+  assert.equal(upstreamCalls(f).length, 1);
+});
+
+test('RunPod warms once, follows pending job ID and unwraps validated generation without leaking other fields', async () => {
+  const f = runpodFixture();
+  const cookie = await f.cookie();
+  const warmup = { request_id: crypto.randomUUID() };
+  const input = newInput();
+  f.replaceFetch(async (url, init) => {
+    if (url.endsWith('/status/job-1')) return Response.json({ id: 'job-1', status: 'COMPLETED', output: model });
+    const { action } = JSON.parse(String(init?.body)).input;
+    return action === 'warmup' ? Response.json({ id: 'job-1', status: 'IN_QUEUE' })
+      : Response.json({ id: 'job-2', status: 'COMPLETED', output: { ...answer(input), debug: 'secret' } });
+  });
+  assert.deepEqual(await (await f.post('warmup', warmup, cookie)).json(), model);
+  f.advance();
+  assert.deepEqual(await (await f.post('generate', { ...input, action: 'swap', extra: 'discard' }, cookie)).json(), answer(input));
+  assert.deepEqual(f.calls.map(call => [call.init?.method, call.url]), [
+    ['POST', 'https://api.runpod.ai/v2/test-123/runsync?wait=90000'],
+    ['GET', 'https://api.runpod.ai/v2/test-123/status/job-1'],
+    ['POST', 'https://api.runpod.ai/v2/test-123/runsync?wait=90000'],
+  ]);
+  const policy = { executionTimeout: 120_000, ttl: 180_000 };
+  assert.deepEqual(JSON.parse(String(f.calls[0].init?.body)), { input: { action: 'warmup', ...warmup }, policy });
+  assert.equal(f.calls[1].init?.body, undefined);
+  assert.equal(f.calls[1].init?.signal, f.calls[0].init?.signal);
+  assert.deepEqual(JSON.parse(String(f.calls[2].init?.body)), { input: { action: 'generate', ...input }, policy });
+  for (const { init } of f.calls) {
+    assert.equal(new Headers(init?.headers).get('authorization'), 'Bearer secret-runpod');
+    assert.equal(new Headers(init?.headers).has('Modal-Key'), false);
+    assert.equal(init?.redirect, 'error');
+  }
+  assert.doesNotMatch(JSON.stringify([...f.storage.entries]), /secret-runpod|iVBORw|job-1|single-use-token/);
+});
+
+test('RunPod never resubmits or releases the lease on ambiguous submission, job ID or polling failures', async () => {
+  for (const result of [
+    () => new Response('upstream trace', { status: 502 }),
+    () => Response.json({ status: 'IN_PROGRESS', id: '../other' }),
+    () => Response.json({ status: 'IN_PROGRESS', id: 'job-1' }),
+    () => Response.json({ status: 'UNKNOWN', id: 'job-1' }),
+    () => new Response('bad JSON'),
+  ]) {
+    const f = runpodFixture();
+    const cookie = await f.cookie();
+    f.replaceFetch(async (_, init) => init?.method === 'POST' ? result()
+      : Response.json({ id: 'different', status: 'COMPLETED', output: model }));
+    const response = await f.send('warmup', { request_id: crypto.randomUUID() }, cookie);
+    assert.equal(await code(response), 'model_timeout');
+    f.advance(121_000);
+    assert.equal(await code(await f.send('warmup', { request_id: crypto.randomUUID() }, cookie)), 'model_busy');
+    assert.equal(f.calls.filter(c => c.init?.method === 'POST').length, 1);
+    assert.ok(f.calls.every(c => !c.url.includes('other')));
+  }
+});
+
+test('RunPod terminal failures are sanitized, free admission and cannot seed a generation', async () => {
+  for (const status of ['FAILED', 'CANCELLED', 'TIMED_OUT', 'COMPLETED', 'UNAUTHORIZED']) {
+    const f = runpodFixture();
+    const cookie = await f.cookie();
+    f.replaceFetch(async () => status === 'UNAUTHORIZED' ? new Response('secret-runpod', { status: 401 })
+      : Response.json({ id: 'job', status, output: { error: 'secret-runpod' } }));
+    const response = await f.send('warmup', { request_id: crypto.randomUUID() }, cookie);
+    assert.equal(response.status, 502);
+    assert.doesNotMatch(await response.text(), /secret-runpod/);
+    f.advance();
+    assert.equal(await code(await f.send('generate', newInput(), cookie)), 'model_not_ready');
+    assert.equal(f.calls.length, 1);
+  }
+});
+
+test('RunPod reserves at most $5 per UTC month across warmups, failures, day changes and restarts', async () => {
+  const f = fixture(true);
+  let now = Date.UTC(2026, 11, 5);
+  const admit = async (i: number) => {
+    // Recreate the admission object for each call, keeping only durable state.
+    const owner = new LiveAdmission({ storage: f.storage }, undefined, () => now);
+    const request_id = crypto.randomUUID();
+    const response = await direct(owner, 'admit', { runpod: true, request_id, kind: i % 2 ? 'generate' : 'warmup',
+      browser: crypto.randomUUID(), ip: hash(i), settings });
+    if (response.ok) await direct(owner, 'finish', { request_id, ...(i % 2 ? {} : { config: model }) });
+    now += 4_000;
+    return response;
+  };
+  for (let i = 0; i < 20; i++) {
+    if (i === 10) now += 86_400_000;
+    assert.equal((await admit(i)).status, 200);
+  }
+  assert.equal(f.storage.entries.get('runpod-month-2026-12'), 500);
+  assert.equal(await code(await admit(20)), 'monthly_limit');
+  now = Date.UTC(2027, 0, 1);
+  assert.equal((await admit(22)).status, 200);
+  assert.equal(f.storage.entries.get('runpod-month-2027-01'), 25);
+});
+
+test('RunPod rejects extra image markers before charging and keeps failed submissions reserved', async () => {
+  const f = runpodFixture();
+  const cookie = await f.cookie();
+  assert.equal(await code(await f.send('generate', { ...newInput(), question: '<image>' }, cookie)), 'invalid_request');
+  assert.equal(f.calls.length, 0);
+  f.replaceFetch(async () => Response.json({ id: 'job', status: 'FAILED', error: 'internal trace' }));
+  assert.equal(await code(await f.send('warmup', { request_id: crypto.randomUUID(), runpod: false }, cookie)), 'model_unavailable');
+  const key = [...f.storage.entries.keys()].find(k => k.startsWith('runpod-month-'))!;
+  assert.equal(f.storage.entries.get(key), 25);
+  f.advance();
+  f.storage.entries.set(key, 500);
+  assert.equal(await code(await f.send('warmup', { request_id: crypto.randomUUID(), runpod: false }, cookie)), 'monthly_limit');
+  assert.equal(f.calls.length, 1);
+});
