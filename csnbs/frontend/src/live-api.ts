@@ -5,6 +5,7 @@ import { parseGatewayConfig, parseLiveAnswer, parseModelConfig } from './live-va
 const messages: Record<string, string> = {
   disabled: 'The live demo is currently switched off. The recorded study remains available.',
   quota_exceeded: 'The live demo has reached its usage allowance. Please try again later or explore the recorded study.',
+  monthly_limit: 'The monthly GPU allowance is exhausted. Try again next month or explore the recorded study.',
   rate_limited: 'Please wait before sending another request.',
   busy: 'The model is helping another visitor. Please try again shortly.',
   starting: 'The model is still starting. Please try connecting again shortly.',
@@ -70,7 +71,7 @@ export function readLiveConfig(): Promise<LiveGatewayConfig> {
 }
 
 // One request across React StrictMode's mount cycle and quick route re-entry.
-// No timers, polling, or periodic refresh: entering the Playground is the trigger.
+// No timers, polling, or periodic refresh: the Playground requests each startup explicitly.
 let warmup: { promise: Promise<LiveModelConfig>; completedAt: number | null } | null = null;
 export function warmLiveModel(turnstileToken?: string): Promise<LiveModelConfig> {
   if (warmup && (warmup.completedAt === null || Date.now() - warmup.completedAt < 30_000)) return warmup.promise;

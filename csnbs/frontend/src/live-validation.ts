@@ -16,6 +16,7 @@ export function parseGatewayConfig(value: unknown): LiveGatewayConfig {
     throw new Error('The live demo connection is not configured correctly. You can still explore the recorded study.');
   }
   return { enabled: value.enabled, local_development: value.local_development, turnstile_site_key: value.turnstile_site_key,
+    ...(value.provider === 'runpod' ? { provider: 'runpod' } : {}),
     max_image_bytes: value.max_image_bytes, max_question_chars: value.max_question_chars, max_output_tokens: value.max_output_tokens };
 }
 

@@ -59,6 +59,7 @@ export default function LivePlayground() {
   const [retryWait, setRetryWait] = useState(0);
   const mounted = useRef(false);
   const attemptedWarmup = useRef(false);
+  const requestedStartup = useRef(false);
   const controller = useRef<AbortController | null>(null);
   const running = useRef(false);
   const answerHeading = useRef<HTMLHeadingElement>(null);
@@ -83,6 +84,8 @@ export default function LivePlayground() {
 
   useEffect(() => {
     if (!gateway?.enabled || attemptedWarmup.current || (!gateway.local_development && !verification)) return;
+    if (gateway.provider === 'runpod' && !requestedStartup.current) return;
+    requestedStartup.current = false;
     attemptedWarmup.current = true;
     setOperation('warming');
     setError(null);
@@ -104,6 +107,7 @@ export default function LivePlayground() {
 
   const busy = operation !== null || imageLoading;
   const verified = gateway?.local_development || !!verification;
+  const awaitingStart = gateway?.provider === 'runpod' && !attemptedWarmup.current && !requestedStartup.current;
   const ready = gateway?.enabled && model?.state === 'READY' && !availabilityError;
   const canRun = !!ready && !!verified && !!image.base64 && !!question.trim() && !busy && retryWait === 0;
   const currentAnswers = answers.filter((entry) => entry.imageSrc === image.src && entry.question === question.trim());
@@ -114,13 +118,15 @@ export default function LivePlayground() {
   const status = operation === 'connecting' ? 'Connecting' : operation === 'warming' ? 'Starting' : operation === 'generating' ? 'Running'
     : availabilityError === 'quota_exceeded' ? 'Usage limit reached' : availabilityError === 'busy' ? 'Busy'
       : availabilityError ? 'Connection needed' : !gateway?.enabled ? 'Offline' : model?.state === 'READY' ? 'Ready' : model?.state === 'BUSY' ? 'Busy' : model?.state === 'STARTING' ? 'Starting'
-      : !gateway.local_development && !verification && !attemptedWarmup.current ? 'Verify to start' : 'Offline';
+      : !gateway.local_development && !verification && !attemptedWarmup.current ? 'Verify to start' : awaitingStart ? 'On standby' : 'Offline';
   const statusDetail = operation === 'connecting' ? 'Checking whether the live demo is available.'
     : operation === 'warming' ? 'Starting the model. A cold start can take a few minutes. You can prepare an image and question while it loads.'
     : operation === 'generating' ? 'The model is generating an answer. The full response will appear when it finishes.'
     : availabilityError === 'quota_exceeded' ? 'The demo has reached its allowance. The measured study remains available.'
     : availabilityError === 'busy' ? 'The model is helping another visitor. Try connecting again shortly.'
     : gateway?.enabled === false ? 'Live inference is switched off. The project and measured study are still available.'
+    : awaitingStart && !verified ? 'Complete visitor verification before starting the GPU.'
+    : awaitingStart ? 'Select Start GPU when you are ready. Starting the model uses paid GPU time.'
     : ready ? 'The model was ready at the last check. It may sleep between requests to conserve resources.'
     : model?.state === 'BUSY' ? 'The model is helping another visitor. Try connecting again shortly.'
     : model?.state === 'STARTING' ? 'The model has not finished loading. Try connecting again shortly.'
@@ -145,6 +151,7 @@ export default function LivePlayground() {
       const config = await readLiveConfig();
       if (!mounted.current) return;
       attemptedWarmup.current = false;
+      requestedStartup.current = true;
       setGateway(config);
     } catch (failure) { if (mounted.current) setError(message(failure)); }
     finally { running.current = false; if (mounted.current) setOperation(null); }
@@ -152,6 +159,10 @@ export default function LivePlayground() {
 
   async function run() {
     if (!canRun || !gateway || !model || running.current) return;
+    if (gateway.provider === 'runpod') {
+      if ((image.longestSide ?? 0) > 4096) { setError('Choose an image no larger than 4,096 pixels per side.'); return; }
+      if (question.includes('<image>')) { setError('Remove the <image> marker. The Playground adds it automatically.'); return; }
+    }
     let payload: Pick<LiveGenerateInput, 'image_b64' | 'image_mime'>;
     try { payload = imagePayload(image.src, gateway.max_image_bytes); }
     catch (failure) { setError(message(failure)); return; }
@@ -198,9 +209,10 @@ export default function LivePlayground() {
     <section className="live-connection" aria-labelledby="live-connection-title">
       <div className="live-connection-copy"><div className="live-status-heading"><span className="live-status-dot" data-ready={!!ready && operation !== 'generating'} aria-hidden="true" />
         <h2 id="live-connection-title" role="status">{status}</h2><span className="live-status-caption">Live GPU demo</span></div><p>{statusDetail}</p></div>
-      {operation !== 'warming' && operation !== 'generating' && <button className="play-secondary-button" type="button" disabled={busy || retryWait > 0} onClick={() => void reconnect()}><RefreshCw size={14} aria-hidden="true" />{operation === 'connecting' ? 'Connecting…' : retryWait > 0 ? 'Wait before retrying' : ready ? 'Reconnect' : 'Try connecting'}</button>}
+      {operation !== 'warming' && operation !== 'generating' && <button className="play-secondary-button" type="button" disabled={busy || retryWait > 0 || (awaitingStart && !verified)} onClick={() => void reconnect()}><RefreshCw size={14} aria-hidden="true" />{operation === 'connecting' ? 'Connecting…' : retryWait > 0 ? 'Wait before retrying' : awaitingStart ? 'Start GPU' : ready ? 'Reconnect' : 'Try connecting'}</button>}
     </section>
     {gateway?.local_development && <p className="live-local-note">Local development · visitor verification is disabled by the local gateway.</p>}
+    {gateway?.provider === 'runpod' && <p className="live-local-note">RunPod Serverless · Each startup or answer reserves $0.25 of the $5 monthly demo allowance. Running a question sends your image and prompt to RunPod. Use a still image up to 4,096 pixels per side.</p>}
     {gateway?.enabled && !gateway.local_development && gateway.turnstile_site_key && <Turnstile siteKey={gateway.turnstile_site_key} resetKey={verificationKey} onToken={setVerification} />}
     {!ready && operation !== 'generating' && <p className="live-fallback"><a href="#/october">Explore the measured October study <ArrowRight size={14} aria-hidden="true" /></a><span>The study is available while the live model is offline or starting.</span></p>}
 

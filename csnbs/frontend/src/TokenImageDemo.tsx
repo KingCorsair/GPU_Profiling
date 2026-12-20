@@ -3,7 +3,7 @@ import type { Dispatch, ReactNode, SetStateAction } from 'react';
 import { ArrowRight, ImagePlus, RotateCcw } from 'lucide-react';
 import './token-demo.css';
 
-export type DemoImage = { src: string; name: string; base64?: string };
+export type DemoImage = { src: string; name: string; base64?: string; longestSide?: number };
 
 // An original illustration, not an evaluation image or model-derived saliency map.
 const sampleSvg = `<svg xmlns="http://www.w3.org/2000/svg" width="576" height="576" viewBox="0 0 576 576">
@@ -69,7 +69,8 @@ export function ImagePicker({ image, onChange, disabled = false, onLoadingChange
       const src = await new Promise<string>((resolve, reject) => { const reader = new FileReader(); reader.onload = () => resolve(String(reader.result)); reader.onerror = () => reject(new Error('Could not read this image.')); reader.readAsDataURL(file); });
       const decoded = new Image(); decoded.src = src; await decoded.decode();
       if (decoded.naturalWidth * decoded.naturalHeight > 40_000_000) throw new Error('Choose an image under 40 megapixels.');
-      if (request === sequence.current) onChange({ src, name: file.name, base64: src.slice(src.indexOf(',') + 1) });
+      if (request === sequence.current) onChange({ src, name: file.name, base64: src.slice(src.indexOf(',') + 1),
+        longestSide: Math.max(decoded.naturalWidth, decoded.naturalHeight) });
     } catch (reason) { if (request === sequence.current) setError(reason instanceof Error && reason.message.startsWith('Choose') ? reason.message : 'This image could not be opened. Try another JPG, PNG, or WebP.'); }
     finally { if (request === sequence.current) { setLoading(false); onLoadingChange?.(false); } }
   }

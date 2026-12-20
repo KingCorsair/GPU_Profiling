@@ -16,6 +16,7 @@ export type LiveModelConfig = {
 
 export type LiveGatewayConfig = {
   enabled: boolean;
+  provider?: 'runpod';
   turnstile_site_key: string | null;
   local_development: boolean;
   max_image_bytes: number;
