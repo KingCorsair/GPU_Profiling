@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { baselineRepeatability, comparePairs, comparabilityReasons, readVerifiedRun, type VerifiedRun } from './analyze.js';
 import { classifyCapacity } from './capacity.js';
+import { buildArrivalOffsets, plannedDurationSeconds } from './arrivals.js';
 import { buildWorkloadOrder, describeWorkload, runQualityReasons, summarizeRun, type DatasetPayload, type LoadConfig, type LoadRun, type RequestResult, type RunManifest } from './loadgen.js';
 
 function fixture(id: string, latency = 20, serial = false, seed = 7): VerifiedRun {
@@ -69,6 +70,75 @@ function refreshSummary(run: VerifiedRun): void {
 function pairs(latencies: number[]) {
   return latencies.map((latency, index) => ({ baseline: fixture(`a-${index}`, 20), candidate: fixture(`b-${index}`, latency), blockId: `pair-${index}` }));
 }
+
+function poissonFixture(id: string, arrivalSeed = 7, latency = 20): VerifiedRun {
+  const run = fixture(id, latency), m = run.manifest;
+  m.config.arrival = 'poisson'; m.config.arrivalSeed = arrivalSeed;
+  const offsets = buildArrivalOffsets(m.config);
+  m.config.durationSeconds = plannedDurationSeconds(m.config);
+  for (const row of run.requests.filter(row => row.phase === 'measurement')) {
+    row.scheduledAtMs = m.timing.plannedStartMs + offsets[row.sequence]!;
+    row.sentAtMs = row.scheduledAtMs; row.completedAtMs = row.sentAtMs + latency;
+    row.latencyMs = latency; row.dispatchLatenessMs = 0; row.plannedToCompleteMs = latency;
+    row.unattributedClientMs = 0;
+  }
+  m.timing.plannedEndMs = m.timing.plannedStartMs + m.config.durationSeconds * 1000;
+  m.timing.finishedMs = m.timing.plannedEndMs + latency;
+  refreshSummary(run);
+  return run;
+}
+
+test('reader verifies fixed-count Poisson schedules and rejects tampered seed, offsets and duration', async (t) => {
+  const run = poissonFixture('poisson-valid');
+  assert.equal((await readVerifiedRun(await save(t, run))).manifest.config.arrival, 'poisson');
+  assert.notEqual(run.manifest.config.measuredRequests, Math.floor(run.manifest.config.requestsPerSecond * run.manifest.config.durationSeconds));
+  const seed = poissonFixture('poisson-seed'); seed.manifest.config.arrivalSeed = 99;
+  await assert.rejects(readVerifiedRun(await save(t, seed)), /Poisson/);
+  const offset = poissonFixture('poisson-offset');
+  const row = offset.requests.find(row => row.phase === 'measurement')!;
+  row.scheduledAtMs += 10; row.sentAtMs! += 10; row.completedAtMs += 10;
+  refreshSummary(offset);
+  await assert.rejects(readVerifiedRun(await save(t, offset)), /prescribed arrivals/);
+  const duration = poissonFixture('poisson-duration');
+  duration.manifest.config.durationSeconds += 1;
+  duration.manifest.timing.plannedEndMs += 1000; duration.manifest.timing.finishedMs += 1000;
+  refreshSummary(duration);
+  await assert.rejects(readVerifiedRun(await save(t, duration)), /Poisson/);
+});
+
+test('Poisson comparisons require paired schedules and one policy, while repetitions may vary seeds', () => {
+  const a = poissonFixture('poisson-a'), b = poissonFixture('poisson-b');
+  b.manifest.server.configuration!.visual_token_num = 128;
+  assert.deepEqual(comparabilityReasons(a.manifest, b.manifest), []);
+  assert.ok(comparabilityReasons(a.manifest, poissonFixture('other-seed', 8).manifest).includes('Unmatched arrival seed'));
+  assert.ok(comparabilityReasons(a.manifest, fixture('uniform').manifest).includes('Unmatched arrival policy'));
+  const repetitions = Array.from({ length: 5 }, (_, i) => poissonFixture(`repeat-${i}`, i + 1));
+  assert.deepEqual(baselineRepeatability(repetitions, 'p50').reasons, []);
+  assert.ok(baselineRepeatability([...repetitions, fixture('mixed')], 'p50').reasons.includes('Unmatched arrival policy'));
+  const matchedPairs = repetitions.map((baseline, i) => ({ baseline, candidate: poissonFixture(`candidate-${i}`, i + 1, 10), blockId: `poisson-${i}` }));
+  assert.equal(comparePairs(matchedPairs, 'p50').conclusion, 'improvement');
+  matchedPairs[0] = { baseline: fixture('uniform-a'), candidate: fixture('uniform-b', 10), blockId: 'uniform' };
+  const mixed = comparePairs(matchedPairs, 'p50');
+  assert.equal(mixed.conclusion, 'inconclusive'); assert.ok(mixed.reasons.includes('Analyze each arrival policy separately'));
+});
+
+test('Poisson rate variation is not failed delivery and does not establish a capacity bracket', async () => {
+  const { summarizeCapacityBracket } = await import('./capacity.js');
+  const run = poissonFixture('random-capacity', 1);
+  // The configured RPS is the distribution parameter, not a required realized rate.
+  run.manifest.summary.achievedArrivalRateRps = 3;
+  const screen = classifyCapacity(run);
+  assert.equal(screen.classification, 'inconclusive');
+  assert.ok(screen.reasons.some(reason => reason.includes('not validated')));
+  assert.equal(screen.sustainableCapacityEstablished, false);
+  const late = poissonFixture('late-capacity');
+  for (const row of late.requests.filter(row => row.phase === 'measurement')) row.dispatchLatenessMs = 500;
+  assert.equal(classifyCapacity(late).classification, 'delivery-invalid');
+  const bracket = summarizeCapacityBracket([run, poissonFixture('random-capacity-2', 2)]);
+  assert.equal(bracket.status, 'inconclusive'); assert.equal(bracket.screenBracketRps, null);
+  const mixed = summarizeCapacityBracket([run, fixture('uniform-capacity')]);
+  assert.ok(mixed.reasons.some(reason => reason.includes('measurement policy')));
+});
 
 test('reader verifies raw hashes, phase-local sequences, workload and recomputed summary', async (t) => {
   const run = fixture('valid'); const directory = await save(t, run);
@@ -401,6 +471,32 @@ test('reports preserve instrumentation comparison scope and accept matched off/o
   assert.match(markdown,/Per-stage medians are not additive/);assert.match(markdown,/do not isolate GPU prefill/);
   assert.match(markdown,/15\.00 \(240\)/);assert.match(markdown,/unavailable \(0\)/);
   assert.match(markdown,/EOS at budget/);assert.match(markdown,/cap without EOS/i);
+});
+
+test('reports retain Poisson identity and distinguish nominal rate from fixed-window capacity', async (t) => {
+  const { planCampaign } = await import('./campaign.js');
+  const { buildReport } = await import('./report.js');
+  const campaign = planCampaign({ campaignId: 'poisson-report', purpose: 'ab', arrival: 'poisson', arrivalSeed: 7,
+    endpoint: 'http://localhost/infer', datasetPath: 'fixture.json', rates: [2], repetitions: 1, measuredRequests: 240,
+    warmupRequests: 10, seed: 7, timeoutMs: 120000, startupTimeoutMs: 1000, gpuExclusive: true,
+    variants: [{ id: 'baseline', command: ['unused'], expected: { model_id: 'llava', visual_token_num: 576 } },
+      { id: 'pruned', command: ['unused'], expected: { model_id: 'llava', visual_token_num: 128 } }] });
+  const directory = await mkdtemp(join(tmpdir(), 'poisson-report-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  for (const trial of campaign.trials) {
+    const run = poissonFixture(trial.trialId);
+    Object.assign(run.manifest.server.configuration!, campaign.spec.variants[trial.variantIndex]!.expected);
+    trial.status = 'complete'; trial.runDirectory = await save(t, run);
+  }
+  const path = join(directory, 'campaign.json'); await writeFile(path, JSON.stringify(campaign));
+  const output = join(directory, 'report'), report = await buildReport(path, output);
+  assert.equal(report.arrival, 'poisson');
+  assert.ok(report.runs.every(run => run.arrival === 'poisson' && run.arrivalSeed === 7));
+  assert.equal(report.runs[0]!.plannedDurationSeconds, report.runs[1]!.plannedDurationSeconds);
+  assert.ok(report.capacityBrackets.every(bracket => bracket.status === 'inconclusive' && bracket.screenBracketRps === null));
+  assert.ok(report.limitations.some(reason => reason.includes('duration and realized rate vary')));
+  assert.match(await readFile(join(output, 'report.md'), 'utf8'), /Nominal RPS/);
+  assert.match(await readFile(join(output, 'trials.csv'), 'utf8'), /arrival,arrivalSeed,plannedDurationSeconds/);
 });
 
 test('baseline reports combine both identical legs for latency spread and never narrate A/A noise as an optimization', async (t) => {

@@ -12,6 +12,14 @@ For LLaVA, 576 visual tokens is the unpruned reference. The token-count experime
 
 The runner randomizes rate-block order and alternates A/B versus B/A order across paired repetitions. Both legs use the same measured question order/seed; repetition advances the seed. It restarts the server and repeats warmup for every leg. A balanced schedule reduces order confounding but does not remove thermal drift or prove independent blocks. Inspect the saved order, resource traces and run conditions.
 
+Declare the arrival distribution as well. Uniform is the historical default.
+Poisson mode uses a fixed request count and seeded exponential gaps, with an
+arrival window ending at the last scheduled request. It represents one random
+arrival model, not every real workload or a guarantee of worse performance.
+Paired legs must replay the same arrival seed; repetitions vary it. The
+[contract](contracts.md#seeded-poisson-arrivals) specifies its random duration,
+independent workload stream, and final-arrival boundary effect.
+
 ## Sample budgets and tail policy
 
 Use a fixed measured request count at every rate, preferably complete workload cycles. Do not let higher RPS silently select different question categories. With the current 90-question workload:
@@ -22,7 +30,11 @@ Use a fixed measured request count at every rate, preferably complete workload c
 | p95-oriented comparison, three cycles | 270 | 540 s | 270 s | p95 becomes eligible at 200 successful observations; p99 unavailable |
 | p99-oriented experiment, twelve cycles | 1080 | 2160 s | 1080 s | p99 becomes eligible at 1000 successful observations; precision still requires assessment |
 
-These are per-trial measured windows; startup, warmup, settling, drain and paired repetitions add time. A count budget is scheduled observations, not a promise of that many successes. Never extend collection until failures disappear from a successful-request quota.
+These are exact per-trial windows for uniform arrivals and expected durations
+for Poisson arrivals; its realized duration varies with the seed. Startup,
+warmup, settling, drain and paired repetitions add time. A count budget is
+scheduled observations, not a promise of that many successes. Never extend
+collection until failures disappear from a successful-request quota.
 
 The committed baseline pilot specification declares three pairs of the same 576-token configuration: six 90-request trials. It can expose repeatability problems but supplies fewer than five paired blocks and no eligible tails. The token A/B specification declares five pairs at each of four rates, with 270 measured requests per trial. That file is a protocol, not evidence it has run. The 1080-request row above is an optional future budget, not an executed campaign.
 
@@ -43,6 +55,11 @@ The analysis API distinguishes `token-count` from `implementation` comparisons. 
 Prefer `successfulThroughputWithinWindowRps` as the current report's primary throughput metric. It counts completions inside the predeclared window. Also show `successfulThroughputIncludingDrainRps`, drain duration, delivered arrival rate and outstanding requests at the window end. At low offered load, equal delivered throughput is expected even when latency changes; it does not prove equal maximum capacity.
 
 `classifyCapacity()` is a finite-window screen. It rejects materially late or incorrect client delivery, identifies failed operational criteria, and checks growth in client outstanding work. A passing screen requires at least 30 seconds and 200 measured requests; it still returns `sustainableCapacityEstablished:false`. The `overloaded` label can follow any request failure, so diagnose whether the cause was actual overload, transport, invalid output, or a service defect. Client outstanding work includes transport and service; it is not measured server queue depth.
+
+That capacity pass/fail policy applies to uniform arrivals. Poisson delivery is
+checked against its seeded schedule, not against a requirement that the realized
+rate match the target within 5%. Its bursty, count-stopped window needs a separate
+capacity protocol; reports keep capacity inconclusive when delivery succeeds.
 
 Declare coarse rates, then separate longer repeated boundary trials to bracket the highest passing and lowest failing rate under a workload, latency/failure policy and observation duration. The current screen does not execute this adaptive search or establish a sustainable-capacity ceiling. A different workload or output policy needs its own bracket.
 

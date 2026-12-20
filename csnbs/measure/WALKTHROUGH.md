@@ -8,7 +8,7 @@ Rehearse, then close this and explain one saved run. Details: [contracts](contra
 
 In [`runLoad()` and `sendOne()`](src/loadgen.ts), Node `performance.now()` is the monotonic duration clock. UTC timestamps identify a run; they do not measure latency.
 
-Illustrative example: at 2 requests/second, requests are scheduled at 0, 500, and 1,000 ms. Suppose the second is sent at 520 ms and finishes at 1,520 ms:
+Illustrative uniform example: at 2 requests/second, requests are scheduled at 0, 500, and 1,000 ms. Suppose the second is sent at 520 ms and finishes at 1,520 ms:
 
 | Quantity | Calculation | Meaning |
 |---|---|---|
@@ -17,6 +17,22 @@ Illustrative example: at 2 requests/second, requests are scheduled at 0, 500, an
 | Scheduled to completion | 1,520 − 500 = 1,020 ms | Both delays together |
 
 The third request is still due at 1,000 ms while the second is outstanding. `isolated` mode deliberately awaits completion; its configured rate is not offered load. A timeout ends client waiting, not necessarily GPU work.
+
+With `--arrival poisson`, a 2-RPS target means an average gap of 500 ms rather
+than exactly 500 ms each time. [`arrivals.ts`](src/arrivals.ts) draws a seeded
+uniform value U strictly between zero and one, then computes
+`gapMs = -log(1 - U) * 1000 / rps`. This is the inverse exponential distribution
+([NIST definition](https://www.itl.nist.gov/div898/handbook/eda/section3/eda3667.htm)).
+Adding the gaps produces absolute offsets. The next request is due at its
+offset even if earlier requests are unfinished; waiting for an earlier response
+would reintroduce coordinated omission.
+
+The budget is still a fixed number of requests. The first arrival also has a
+random gap, and the arrival window ends at the last scheduled request, so its
+duration varies. Same arrival seed, rate and count reproduce the same gaps;
+actual send times and response times can differ. The workload shuffle has its
+own random stream. Rehearse the distinction between target rate, realized
+arrival rate, dispatch lateness and response latency before interpreting a run.
 
 In the [saved CPU demonstration](../../results/calibration/2026-10-01/coordinated-omission-fixed-10000/report.md), at a 750-RPS target, open loop delivered 10,000 requests in the 13.333-second reference window; the completion-paced control delivered 4,442. Their p95s were 9,768.202 ms and 3.359 ms. The control hid intended arrivals before dispatch. These synthetic observations do not establish model/GPU performance.
 

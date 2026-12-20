@@ -83,6 +83,37 @@ test('future monitor captures OS-visible CPU observations by default even withou
  for(const row of rows){assert.ok(row.cpuLoad);validateOptionalCpuLoad(row.cpuLoad);}
 });
 
+test('slow resource polls do not accumulate work that starts after shutdown',async(t)=>{
+ const root=await mkdtemp(join(tmpdir(),'slow-resource-monitor-'));t.after(()=>rm(root,{recursive:true,force:true}));
+ t.mock.timers.enable({apis:['setInterval']});
+ let release!:()=>void,calls=0;
+ const blocked=new Promise<void>(resolve=>{release=resolve;});
+ const path=join(root,'resources.jsonl');
+ const stop=await monitorResources(path,async()=>{calls++;await blocked;return 'GPU-fixture,A40,0,1000,40,75,1000\n';});
+ t.mock.timers.tick(5000);
+ const stopping=stop();
+ const stoppedAgain=stop();
+ release();await Promise.all([stopping,stoppedAgain]);
+ assert.equal(calls,1,'shutdown must finish only the active poll, without starting missed ticks');
+ const rows=(await readFile(path,'utf8')).trim().split('\n').map(line=>JSON.parse(line));
+ assert.equal(rows.length,1);assert.equal(rows[0].values[0],'GPU-fixture');
+ t.mock.timers.tick(5000);assert.equal(calls,1,'a stopped monitor must not restart');
+});
+
+test('an active failed GPU poll remains one recorded observation during shutdown',async(t)=>{
+ const root=await mkdtemp(join(tmpdir(),'failed-resource-monitor-'));t.after(()=>rm(root,{recursive:true,force:true}));
+ t.mock.timers.enable({apis:['setInterval']});
+ let reject!: (error:Error)=>void,calls=0;
+ const blocked=new Promise<string>((_,fail)=>{reject=fail;});
+ const path=join(root,'resources.jsonl');
+ const stop=await monitorResources(path,()=>{calls++;return blocked;});
+ t.mock.timers.tick(5000);
+ const stopping=stop();reject(Error('GPU query timeout'));await stopping;
+ const rows=(await readFile(path,'utf8')).trim().split('\n').map(line=>JSON.parse(line));
+ assert.equal(calls,1);assert.equal(rows.length,1);assert.match(rows[0].error,/GPU query timeout/);
+ validateOptionalCpuLoad(rows[0].cpuLoad);
+});
+
 test('verified reader and raw importer preserve CPU fields and reject a corrupt first import',async(t)=>{
  const root=await mkdtemp(join(tmpdir(),'cpu-resources-'));t.after(()=>rm(root,{recursive:true,force:true}));
  const observed=await sampleResources(async()=>'GPU-fixture,A40,0,1000,40,75,1000\n',sampleCpuLoad(source()));

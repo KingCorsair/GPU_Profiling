@@ -5,6 +5,7 @@ import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 import assert from 'node:assert/strict';
 import { syncArchive } from './archive.mjs';
+import { syncCurrentStudy } from './current-study.mjs';
 
 const frontend = fileURLToPath(new URL('../', import.meta.url));
 const repository = path.resolve(frontend, '../..');
@@ -57,3 +58,5 @@ for (const name of ['vispruner_under_load', 'vispruner_under_load_story']) {
 console.log(`Verified and copied ${rawRuns.length} saved runs and 4 original plots. No metrics recalculated.`);
 const archive = await syncArchive(repository, frontend, source);
 console.log(`Indexed ${archive.runs.length} saved runs; ${archive.issues.length} files need review.`);
+const study = await syncCurrentStudy(repository, frontend, archive);
+console.log(`Verified October 1 presentation: ${study.totals.campaigns} campaigns, ${study.totals.trials} trials; accuracy ${study.accuracy.status}. No metrics recalculated.`);

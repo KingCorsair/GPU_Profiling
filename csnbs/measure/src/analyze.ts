@@ -3,6 +3,7 @@ import { readFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { percentile, summarizeRun, runQualityReasons, validateConfig, type LoadRun, type RequestResult, type RunManifest } from './loadgen.js';
 import { validateOptionalCpuLoad } from './cpu_resources.js';
+import { arrivalMode, effectiveArrivalSeed, buildArrivalOffsets, plannedDurationSeconds } from './arrivals.js';
 
 export type VerifiedResources = {
   file: 'resources.jsonl'; count: number; sha256: string; scope: string | null;
@@ -38,7 +39,9 @@ export async function readVerifiedRun(directory: string): Promise<VerifiedRun> {
   invariant(['complete', 'aborted'].includes(manifest.status), 'Invalid final run status');
   invariant(manifest.runKind === manifest.config.runKind, 'Run kind differs from configuration');
   validateConfig(manifest.config);
-  invariant(manifest.config.measuredRequests === Math.floor(manifest.config.requestsPerSecond * manifest.config.durationSeconds + 1e-9), 'Configured duration/rate differs from measured request budget');
+  if (arrivalMode(manifest.config) === 'uniform') invariant(manifest.config.measuredRequests === Math.floor(manifest.config.requestsPerSecond * manifest.config.durationSeconds + 1e-9), 'Configured duration/rate differs from measured request budget');
+  else invariant(close(manifest.config.durationSeconds, plannedDurationSeconds(manifest.config)), 'Configured Poisson duration differs from seeded arrivals');
+  const arrivalOffsets = buildArrivalOffsets(manifest.config);
   const bytes = await readFile(join(directory, 'requests.jsonl'));
   invariant(hash(bytes) === manifest.requests.sha256, 'Raw request SHA-256 mismatch');
   const lines = bytes.toString('utf8').trim().split('\n').filter(Boolean);
@@ -102,7 +105,7 @@ export async function readVerifiedRun(directory: string): Promise<VerifiedRun> {
     invariant(typeof utc === 'string' && Number.isFinite(Date.parse(utc)) && Math.abs(Date.parse(utc) - (timing.performanceTimeOriginUnixMs + clock)) <= 1.001, 'UTC timestamp differs from monotonic clock epoch');
   }
   for (const row of phases.measurement) {
-    if (manifest.runKind !== 'isolated') invariant(close(row.scheduledAtMs, timing.plannedStartMs + row.sequence * 1000 / manifest.config.requestsPerSecond), 'Open-loop schedule differs from prescribed arrivals');
+    if (manifest.runKind !== 'isolated') invariant(clockClose(row.scheduledAtMs, timing.plannedStartMs + arrivalOffsets[row.sequence]!), 'Open-loop schedule differs from prescribed arrivals');
     if (row.sentAtMs !== null) invariant(row.sentAtMs >= timing.plannedStartMs, 'Measured request dispatched before measurement phase');
   }
   const latestWarmup = phases.warmup.reduce((latest, row) => Math.max(latest, row.completedAtMs), -Infinity);
@@ -165,6 +168,11 @@ export function comparabilityReasons(a: RunManifest, b: RunManifest, kind: Compa
   const reasons: string[] = [];
   const compare = (left: unknown, right: unknown, name: string) => { if (stable(left) !== stable(right)) reasons.push(`Unmatched ${name}`); };
   compare(a.runKind, b.runKind, 'run kind');
+  compare(arrivalMode(a.config), arrivalMode(b.config), 'arrival policy');
+  if (arrivalMode(a.config) === 'poisson' && arrivalMode(b.config) === 'poisson') {
+    compare(effectiveArrivalSeed(a.config), effectiveArrivalSeed(b.config), 'arrival seed');
+    compare(buildArrivalOffsets(a.config), buildArrivalOffsets(b.config), 'arrival schedule');
+  }
   for (const key of ['requestsPerSecond', 'durationSeconds', 'measuredRequests', 'timeoutMs', 'warmupRequests', 'settleMs'] as const) compare(a.config[key], b.config[key], key);
   compare(a.workload.id, b.workload.id, 'workload'); compare(a.workload.measuredOrderHash, b.workload.measuredOrderHash, 'measured request order');
   compare(a.source.gitCommit, b.source.gitCommit, 'measurement harness commit');
@@ -192,6 +200,7 @@ export function comparePairs(pairs: RunPair[], metric: ComparisonMetric = 'succe
   const runIds = new Set<string>();
   const higher = !['p50', 'p95', 'p99'].includes(metric);
   const rate = pairs[0]?.baseline.manifest.config.requestsPerSecond;
+  const arrivals = pairs[0] ? arrivalMode(pairs[0].baseline.manifest.config) : null;
   for (const pair of pairs) {
     if (seen.has(pair.blockId)) reasons.push(`Duplicate independent block ${pair.blockId}`); seen.add(pair.blockId);
     for (const run of [pair.baseline, pair.candidate]) {
@@ -199,6 +208,7 @@ export function comparePairs(pairs: RunPair[], metric: ComparisonMetric = 'succe
       if (run.manifest.status !== 'complete') reasons.push('Incomplete run in comparison');
       if (!run.manifest.quality.reportable) reasons.push(...run.manifest.quality.reasons.map((reason) => `Run checks: ${reason}`));
       if (run.manifest.config.requestsPerSecond !== rate) reasons.push('Analyze each offered rate separately');
+      if (arrivalMode(run.manifest.config) !== arrivals) reasons.push('Analyze each arrival policy separately');
     }
     reasons.push(...comparabilityReasons(pair.baseline.manifest, pair.candidate.manifest, kind));
     const a = valueFor(pair.baseline, metric), b = valueFor(pair.candidate, metric);
@@ -232,7 +242,12 @@ export function baselineRepeatability(runs: VerifiedRun[], metric: ComparisonMet
     if (!run.manifest.quality.reportable) reasons.push('Some baseline trials fail run-quality checks; spread is descriptive only');
     if (reference) {
       // Repetition seeds may shuffle the same complete workload; all scientific controls still match.
-      reasons.push(...comparabilityReasons(reference, run.manifest).filter((reason) => reason !== 'Unmatched measured request order'));
+      const repeatVaryingControls = new Set(['Unmatched measured request order']);
+      if (arrivalMode(reference.config) === 'poisson' && arrivalMode(run.manifest.config) === 'poisson') {
+        // Fixed-count Poisson repetitions intentionally vary their seed and realized duration.
+        for (const name of ['arrival seed', 'arrival schedule', 'durationSeconds']) repeatVaryingControls.add(`Unmatched ${name}`);
+      }
+      reasons.push(...comparabilityReasons(reference, run.manifest).filter((reason) => !repeatVaryingControls.has(reason)));
       if (stable(reference.server.configuration) !== stable(run.manifest.server.configuration)) reasons.push('Baseline effective configurations differ');
     }
   }

@@ -20,13 +20,25 @@ export async function sampleResources(readGpu:()=>Promise<string>=queryGpu,cpuLo
    fields:['uuid','name','utilization_percent','memory_mib','temperature_c','power_w','sm_mhz'],values:line.split(',').map(s=>s.trim()),...cpu}));
  }catch(error){return [{recordedAtUtc,error:String(error),...cpu}];}
 }
-export async function monitorResources(path:string):Promise<()=>Promise<void>>{
- const file=await open(path,'wx');let pending=Promise.resolve();let stopped=false;
- const sample=()=>{pending=pending.then(async()=>{
-  if(stopped)return;
-  const rows=await sampleResources(queryGpu,sampleCpuLoad());
-  for(const row of rows)await file.write(JSON.stringify(row)+'\n');
- });};
- sample();const timer=setInterval(sample,1000);
- return async()=>{clearInterval(timer);await pending;stopped=true;await file.sync();await file.close();};
+export async function monitorResources(path:string,readGpu:()=>Promise<string>=queryGpu):Promise<()=>Promise<void>>{
+ const file=await open(path,'wx');let pending=Promise.resolve();let stopped=false,sampling=false;
+ let failure:unknown=null,stopping:Promise<void>|null=null;
+ const sample=()=>{
+  // Missed polling ticks are skipped: replaying them adds load without recovering past observations.
+  if(stopped||sampling)return;
+  sampling=true;
+  pending=(async()=>{
+   const rows=await sampleResources(readGpu,sampleCpuLoad());
+   for(const row of rows)await file.write(JSON.stringify(row)+'\n');
+  })().catch((error:unknown)=>{failure=error;stopped=true;clearInterval(timer);}).finally(()=>{sampling=false;});
+ };
+ const timer=setInterval(sample,1000);sample();
+ return ()=>{
+  stopped=true;clearInterval(timer);
+  stopping??=(async()=>{
+   try{await pending;if(failure!==null)throw failure;await file.sync();}
+   finally{await file.close();}
+  })();
+  return stopping;
+ };
 }

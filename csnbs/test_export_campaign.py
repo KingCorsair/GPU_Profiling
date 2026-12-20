@@ -24,7 +24,7 @@ class ExportTests(unittest.TestCase):
                          "sha256": "sha256:" + hashlib.sha256(self.raw).hexdigest()}}).encode()
         (self.run / "run.json").write_bytes(self.run_bytes)
         (self.source / "attempt-1" / "server.log").write_text("exact log bytes\n")
-        self.remote = "/workspace/rithvik-results/campaign-1"
+        self.remote = "/workspace/measurement-results/campaign-1"
         self.campaign = {"schema": "loadgen-campaign", "schemaVersion": 2, "campaignId": "campaign-1",
             "spec": {"datasetPath": "/workspace/repo/dev.json", "unrelatedPath": "/keep-this/exactly"},
             "specHash": "do-not-recalculate", "schedule": [{"trialId": "t1"}],

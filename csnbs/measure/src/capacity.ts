@@ -1,5 +1,6 @@
 import { percentile } from './loadgen.js';
 import type { VerifiedRun } from './analyze.js';
+import { arrivalMode } from './arrivals.js';
 
 export type CapacityScreen = {
   classification: 'delivery-invalid' | 'overloaded' | 'finite-window-pass' | 'inconclusive';
@@ -20,11 +21,16 @@ export function classifyCapacity(run: VerifiedRun): CapacityScreen {
   const queueObserved = rows.length > 0 && rows.filter((row) => typeof row.serverMetrics?.queue_ms === 'number').length === rows.length;
   const reasons: string[] = [];
   let classification: CapacityScreen['classification'] = 'inconclusive';
-  const deliveryError = summary.achievedArrivalRateRps === null || Math.abs(summary.achievedArrivalRateRps / manifest.config.requestsPerSecond - 1) > 0.05;
+  const poisson = arrivalMode(manifest.config) === 'poisson';
+  // A random realization need not deliver the distribution's expected rate exactly.
+  const deliveryError = !poisson && (summary.achievedArrivalRateRps === null || Math.abs(summary.achievedArrivalRateRps / manifest.config.requestsPerSecond - 1) > 0.05);
   if (manifest.runKind !== 'open-loop') reasons.push('Capacity requires open-loop arrivals');
   else if (manifest.status !== 'complete') { classification = 'delivery-invalid'; reasons.push('Run was interrupted or aborted'); }
   else if (summary.dispatchedRequests !== summary.totalRequests || deliveryError || dispatchP95Ms === null || dispatchP95Ms > Math.max(10, 100 / manifest.config.requestsPerSecond)) {
     classification = 'delivery-invalid'; reasons.push('Client delivery deviates from the prescribed schedule');
+  } else if (poisson) {
+    reasons.push('Fixed-count Poisson arrivals have random observation durations; the uniform fixed-window capacity screen is not validated for this policy');
+    if (summary.failedRequests > 0) reasons.push('Observed request failures/timeouts require diagnosis');
   } else if (summary.failedRequests > 0) { classification = 'overloaded'; reasons.push('Observed request failures/timeouts; capacity criterion failed (cause needs diagnosis)'); }
   else if (backlogGrowth > Math.max(2, rows.length * 0.03) && summary.outstandingAtWindowEnd > Math.max(2, rows.length * 0.05)) {
     classification = 'overloaded'; reasons.push('Client outstanding work grows through the observation window');
@@ -57,7 +63,7 @@ function comparableCapacityIdentity(run: VerifiedRun): string {
   const stable = (value: unknown): unknown => Array.isArray(value) ? value.map(stable)
     : value !== null && typeof value === 'object' ? Object.fromEntries(Object.entries(value).sort(([a], [b]) => a.localeCompare(b)).map(([key, item]) => [key, stable(item)])) : value;
   return JSON.stringify(stable({
-    runKind: m.runKind, workload: m.workload.id, requestBudget: m.config.measuredRequests,
+    runKind: m.runKind, arrival: arrivalMode(m.config), workload: m.workload.id, requestBudget: m.config.measuredRequests,
     warmup: m.config.warmupRequests, settleMs: m.config.settleMs, timeout: m.config.timeoutMs,
     harnessCommit: m.source.gitCommit, serverSource: m.server.source,
     serverHardware: m.server.hardware, gpuModels: m.hardware.gpuModels,

@@ -4,6 +4,7 @@ import { mkdir, open, writeFile, readFile, rename } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { collectServerMetadata, type ServerMetadata } from "./server_metadata.js";
+import { arrivalMode, effectiveArrivalSeed, buildArrivalOffsets, plannedDurationSeconds, type ArrivalMode } from "./arrivals.js";
 
 export type RunKind = "open-loop" | "isolated" | "smoke";
 export type Phase = "warmup" | "measurement";
@@ -21,6 +22,7 @@ export type LoadConfig = {
   measuredRequests: number; timeoutMs: number; datasetPath: string;
   warmupRequests: number; seed: number; settleMs: number; runKind: RunKind;
   outputDir: string; runDeadlineMs: number | null;
+  arrival?: ArrivalMode; arrivalSeed?: number;
 };
 export type ServerMetrics = {
   schema_version?: number; service_ms?: number; queue_ms?: number | null;
@@ -98,13 +100,20 @@ export function validateConfig(config: LoadConfig): void {
   if (!Number.isFinite(config.settleMs) || config.settleMs < 0) throw new Error("settleMs must be nonnegative and finite");
   if (config.runDeadlineMs !== null) positive(config.runDeadlineMs, "runDeadlineMs");
   if (!["open-loop", "isolated", "smoke"].includes(config.runKind)) throw new Error("Unknown run kind");
+  const mode = arrivalMode(config);
+  effectiveArrivalSeed(config);
+  if (mode === "poisson") {
+    if (config.runKind === "isolated") throw new Error("Poisson arrivals cannot use completion-paced isolated mode");
+    const duration = plannedDurationSeconds(config);
+    if (Math.abs(config.durationSeconds - duration) > Math.max(1e-9, duration * Number.EPSILON * 8)) throw new Error("durationSeconds differs from the seeded Poisson arrival window");
+  }
   const url = new URL(config.endpoint);
   if (!["http:", "https:"].includes(url.protocol)) throw new Error("endpoint must use HTTP or HTTPS");
   if (!config.datasetPath || !config.outputDir) throw new Error("datasetPath and outputDir are required");
 }
 
 export function parseLoadConfig(args = process.argv.slice(2)): LoadConfig {
-  const allowed = new Set(["endpoint", "rps", "duration", "requests", "timeout", "dataset", "warmup", "seed", "settle-ms", "run-kind", "output-dir", "run-deadline-ms"]);
+  const allowed = new Set(["endpoint", "rps", "duration", "requests", "timeout", "dataset", "warmup", "seed", "settle-ms", "run-kind", "output-dir", "run-deadline-ms", "arrival", "arrival-seed"]);
   const flags = new Map<string, string>();
   for (let i = 0; i < args.length; i += 2) {
     const flag = args[i]!;
@@ -123,6 +132,8 @@ export function parseLoadConfig(args = process.argv.slice(2)): LoadConfig {
   const rps = Number(flags.get("rps") ?? (kind === "isolated" ? "1" : required("rps")));
   const requested = flags.has("requests") ? Number(flags.get("requests")) : null;
   const duration = flags.has("duration") ? Number(flags.get("duration")) : null;
+  const arrival = arrivalMode({ arrival: (flags.get("arrival") ?? "uniform") as ArrivalMode });
+  if (arrival === "poisson" && (requested === null || duration !== null)) throw new Error("Poisson arrivals require --requests and do not accept --duration; the seeded arrival window varies");
   if (requested === null && duration === null) throw new Error("Supply --requests or --duration");
   if (duration !== null) positive(duration, "duration");
   if (requested !== null) positive(requested, "requests", true);
@@ -136,7 +147,13 @@ export function parseLoadConfig(args = process.argv.slice(2)): LoadConfig {
     seed: Number(flags.get("seed") ?? "90"), settleMs: Number(flags.get("settle-ms") ?? "0"), runKind: kind,
     outputDir: resolve(flags.get("output-dir") ?? defaultOutputRoot),
     runDeadlineMs: flags.has("run-deadline-ms") ? Number(flags.get("run-deadline-ms")) : null,
+    arrival,
   };
+  if (flags.has("arrival-seed")) config.arrivalSeed = Number(flags.get("arrival-seed"));
+  if (arrival === "poisson") {
+    config.arrivalSeed = effectiveArrivalSeed(config)!;
+    config.durationSeconds = plannedDurationSeconds(config);
+  }
   validateConfig(config);
   return config;
 }
@@ -302,9 +319,10 @@ export async function runLoad(config: LoadConfig, payloads: readonly DatasetPayl
   const runId = options.runId ?? randomUUID();
   const controller = new AbortController();
   const signal = options.signal ? AbortSignal.any([controller.signal, options.signal]) : controller.signal;
-  const deadline = config.runDeadlineMs === null ? null : setTimeout(() => controller.abort("Run deadline exceeded"), config.runDeadlineMs);
   const order = buildWorkloadOrder(payloads, config.measuredRequests, config.seed);
   const warmupOrder = buildWorkloadOrder(payloads, config.warmupRequests, config.seed ^ 0x51ed);
+  const arrivalOffsets = config.runKind === "isolated" ? null : buildArrivalOffsets(config);
+  const deadline = config.runDeadlineMs === null ? null : setTimeout(() => controller.abort("Run deadline exceeded"), config.runDeadlineMs);
   const warmupResults: RequestResult[] = [];
   const measured: Promise<RequestResult>[] = [];
   let plannedStartMs = performance.now();
@@ -321,7 +339,7 @@ export async function runLoad(config: LoadConfig, payloads: readonly DatasetPayl
     plannedStartMs = performance.now();
     plannedEndMs = plannedStartMs + config.durationSeconds * 1000;
     for (let sequence = 0; sequence < config.measuredRequests; sequence++) {
-      const scheduledAtMs = config.runKind === "isolated" ? performance.now() : plannedStartMs + sequence * 1000 / config.requestsPerSecond;
+      const scheduledAtMs = config.runKind === "isolated" ? performance.now() : plannedStartMs + arrivalOffsets![sequence]!;
       await waitUntil(scheduledAtMs, signal);
       const payload = payloads[order[sequence]!]!;
       const pending = sendOne(baseResult(runId, "measurement", sequence, scheduledAtMs, payload), config, payload, signal).then(emit);

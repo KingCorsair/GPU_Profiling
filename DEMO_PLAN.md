@@ -1,5 +1,14 @@
 # Demo plan — frontend + backend for the project demo
 
+> **Historical plan, August 2026.** The current local frontend now has a project
+> overview and a clearly labeled synthetic explorer, with separate September and
+> October evidence pages. The hypotheses and implementation gaps below are not
+> a statement of current results. In particular, the October campaign measured
+> batch-one serving, not optimized batching, and matched validated accuracy is
+> still pending. Use [current findings](csnbs/measure/OCT01_RESULTS.md),
+> [measurement status](csnbs/MEASUREMENT_STATUS.md), and the
+> [frontend guide](csnbs/frontend/README.md) for current behavior and boundaries.
+
 Shared plan, not any one person's doc — the demo needs input from all three of us:
 Amay owns "Playground UI" per CLAUDE.md's team table, but the data behind it is Rithvik's
 loadgen harness (Speed axis) and Sribhav's eval results (Accuracy axis). Answers: what does

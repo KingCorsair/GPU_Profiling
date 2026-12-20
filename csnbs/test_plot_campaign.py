@@ -30,6 +30,22 @@ def fixture():
 
 
 class PlotCampaignTests(unittest.TestCase):
+    def test_poisson_rates_are_labeled_nominal_and_mixed_distributions_rejected(self):
+        report = fixture()
+        report["arrival"] = "poisson"
+        for run in report["runs"]:
+            run["arrival"] = "poisson"
+        with tempfile.TemporaryDirectory() as directory:
+            paths = render_report(report, Path(directory))
+            svg = Path(paths["svg"]).read_text()
+            self.assertIn("Nominal expected requests / second", svg)
+            self.assertIn("Nominal expected rate (reference)", svg)
+            self.assertIn("final scheduled arrival", svg)
+            self.assertNotIn("Offered rate (reference)", svg)
+        report["runs"][0]["arrival"] = "uniform"
+        with self.assertRaisesRegex(ValueError, "arrival distributions"):
+            validate_report(report)
+
     def test_two_runs_with_null_tails_export_png_and_svg_and_keep_integration_label(self):
         report = fixture()
         before = copy.deepcopy(report)

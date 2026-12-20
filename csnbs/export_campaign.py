@@ -3,7 +3,7 @@
 Examples:
   python csnbs/export_campaign.py /tmp/campaign /path/to/new-export
   python csnbs/export_campaign.py /tmp/copied-pod-campaign /path/to/new-export \
-      --source-root /workspace/rithvik-results/original-campaign
+      --source-root /workspace/measurement-results/original-campaign
 
 The second form maps only that exact original root to the supplied local tree.
 It never searches for similarly named runs. The original campaign bytes are saved

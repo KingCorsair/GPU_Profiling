@@ -12,6 +12,7 @@ export type Run = {
   sha256: string;
 };
 export type Campaign = {
+  publicPreview?: true;
   campaign: {
     name: string;
     runDateUtc: string;
@@ -40,6 +41,7 @@ export function parseCampaign(input: unknown): Campaign {
   const invalid = () => { throw new Error('Incomplete or incompatible benchmark campaign'); };
   if (!isObject(input) || !isObject(input.campaign)) return invalid();
   if (input.offeredRps !== 3 || input.visualTokenNum !== 128 || input.percentile !== 'p50') return invalid();
+  if (input.publicPreview !== undefined && input.publicPreview !== true) return invalid();
   const campaign = input.campaign;
   if (campaign.runDateUtc !== '2026-09-01' || campaign.gpu !== 'NVIDIA A40' || campaign.batchSize !== 1 || campaign.importantRatio !== 0.5 || campaign.maxNewTokens !== 64 || campaign.status !== 'exploratory') return invalid();
   if (!['name', 'gitCommit', 'workloadId'].every((key) => typeof campaign[key] === 'string' && campaign[key].length > 0)) return invalid();

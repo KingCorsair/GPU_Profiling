@@ -4,12 +4,55 @@
 
 ## Invocation and phases
 
-Use `--endpoint URL --rps RATE --requests COUNT --dataset PATH`. `--duration SECONDS` remains supported: its measured budget is `floor(RATE * SECONDS)`. If both count and duration are provided they must agree. For matched comparisons prefer a constant `--requests` budget at every RPS; count alone sets duration to count/rate. Also supported:
+Use `--endpoint URL --rps RATE --requests COUNT --dataset PATH`. The default
+`--arrival uniform` preserves evenly spaced arrivals. In uniform mode,
+`--duration SECONDS` remains supported: its measured budget is
+`floor(RATE * SECONDS)`. If both count and duration are provided they must agree.
+For matched comparisons prefer a constant `--requests` budget at every RPS;
+uniform count-only runs set duration to count/rate. Also supported:
 
 - `--warmup N` (default 10), `--seed N` (default 90), `--settle-ms N` (default 0).
 - `--timeout MS` (default 120000) is a per-request client timeout.
 - `--run-deadline-ms MS` optionally bounds warmup, settling, measurement and drain together, after setup. A reached deadline aborts the run and preserves outcomes.
 - `--run-kind open-loop|isolated|smoke` and `--output-dir PATH`.
+
+### Seeded Poisson arrivals
+
+`--arrival poisson` requires `--requests COUNT` and rejects `--duration` and
+`--run-kind isolated`. This is a **fixed-count** experiment: draw COUNT independent
+exponential interarrival gaps with mean `1000 / RATE` milliseconds, including the
+gap before the first request. Accumulate these gaps before timing begins and
+dispatch each request at its absolute scheduled offset. Responses never schedule
+the next arrival. Gaps are not rescaled to force an exact realized rate.
+
+`--arrival-seed N` selects the arrival schedule and defaults to `--seed N`.
+The workload shuffle and arrival generator use separate random streams; adding
+workload records does not consume arrival draws. `config.arrival` and
+`config.arrivalSeed` record the selected policy and effective arrival seed.
+Legacy manifests without arrival fields mean uniform. The verified reader
+reconstructs every offset and the declared duration from these controls.
+
+The arrival window ends at the final scheduled arrival. Its length is random
+across seeds, known before collection, and stored as `config.durationSeconds`.
+The requested RPS is the process's target intensity, not a guarantee that
+COUNT/window duration equals that rate. Count/window duration and the existing
+first-to-last dispatch-span estimate are also different quantities. Completed
+requests after the window are retained as drain. A positive-duration final
+request necessarily finishes after this boundary; outstanding work alone at
+that instant is not proof of overload. The uniform capacity screen is therefore
+not used to claim pass/fail capacity for Poisson traffic; successful delivery
+leaves capacity inconclusive.
+
+Campaign specifications accept `arrival: "poisson"` and optional `arrivalSeed`.
+Both paired legs use `(arrivalSeed ?? seed) + repetition`; repetitions start at
+zero. They keep the same request count, workload order and arrival offsets.
+The reader rejects a changed policy, seed, offset or duration. Statistical
+comparisons reject unmatched arrival policies/seeds within a pair. Repetition
+summaries allow the prescribed seed and resulting duration to vary.
+
+Uniform scheduling, warmup, percentile gates and historical artifacts are
+unchanged. Interruptions retain one terminal outcome per scheduled request;
+a deadline aborts the run rather than quietly truncating or resampling arrivals.
 
 Images and questions are loaded before any timing. Server image decoding and preprocessing remain inside HTTP latency. Warmup requests run sequentially, each completing before the next. After successful warmup and optional settling, a fresh measured clock begins. Warmup failure aborts measurement because client failure does not prove server work has drained. Every attempted warmup and every predeclared measured request still receives a terminal record on graceful interruption; undispatched records are cancelled with null request durations.
 

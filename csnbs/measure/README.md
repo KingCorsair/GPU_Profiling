@@ -4,6 +4,29 @@ The canonical client is TypeScript in this directory. It records full HTTP laten
 
 Use the [component walkthrough](WALKTHROUGH.md) to rehearse the timing, experimental units, evidence trail, and limits aloud.
 
+## Random arrival spacing
+
+Add `--arrival poisson --requests 270 --rps 2 --seed 90` to replay a fixed budget
+with random interarrival gaps. `--seed` controls workload order and supplies the
+default arrival seed; `--arrival-seed` can hold arrivals fixed while changing
+workload ordering. For example, against an already running local model server:
+
+```sh
+npm --prefix csnbs/measure run dev -- \
+  --endpoint http://127.0.0.1:8000/infer \
+  --dataset vis_pruner_copy/vispruner_eval_dataset/dev.json \
+  --arrival poisson --requests 270 --rps 2 --seed 90 --arrival-seed 123 \
+  --timeout 600000 --output-dir /tmp/poisson-measurements
+```
+
+Run this command from the repository root. The request count is fixed; arrival
+duration varies with the seed and is recorded before collection. Poisson mode
+rejects `--duration` and isolated/completion-paced mode. Uniform remains the
+default. A campaign can set `"arrival": "poisson", "arrivalSeed": 123`; paired
+legs replay the same gaps and repetitions advance the seed. Freeze the campaign
+budget and source before a GPU run. See the [arrival contract](contracts.md#seeded-poisson-arrivals)
+for window boundaries, rate interpretation and verification.
+
 Node 20.19+ is supported; Node 20 is the deployment baseline and CI also checks Node 24. Run `npm ci`, `npm run typecheck`, `npm test`, and `npm run build` here. The local test suite uses loopback HTTP. GPU runtime dependencies come from the existing Docker image; do not install Python packages on a running pod.
 
 ## End-to-end CPU validation
@@ -22,7 +45,21 @@ Synthetic results verify the pipeline; they do not establish GPU performance. Se
 
 ## GPU deployment
 
+Model-mode `csnbs/server.py` now defaults to four PyTorch intra-op threads before
+loading LLaVA. Set `TORCH_THREADS` to a positive integer to override it; `/health`
+records the effective value as `configuration.torch_num_threads`, which the harness
+retains in `run.json`. This follows the upstream CPU-throttling diagnosis, but a
+new GPU baseline is still required. Historical October artifacts keep their
+original configuration and execution identities. See the
+[November upstream review](NOV11_REVIEW.md) before using Amay's WP6 driver.
+
 Use a separate clean checkout under `/workspace` on the existing pod. Keep logs/results outside that checkout during collection so subsequent trials retain clean source provenance. Check that no other compute processes are running, reserve the GPU, and set `gpuExclusive:true` only for that reservation. The campaign checks for existing GPU processes before every model trial and refuses any occupied HTTP endpoint. Set `LLAVA_TIMING_FILE` outside both the measurement checkout and the shared checkout; the supplied GPU specifications already do this. It only terminates its own child server; it never stops the pod.
+
+New setup uses neutral directories: `/workspace/measurement-models` for model
+files and `/workspace/measurement-results` for collected output. Provision the
+checkpoint at the configured path before running a new campaign. These defaults
+do not rename existing pod directories or rewrite completed campaign records;
+the frozen evidence retains the exact paths used at collection time.
 
 1. Use the immutable commit of the measurement branch; run `npm ci --prefix csnbs/measure` once. Keep the installed Python/CUDA environment from the pod image.
 2. Download the pinned LLaVA checkpoint using `scripts/download_models.sh llava` (the pinned, no-install downloader) or the already-installed `huggingface_hub.snapshot_download` at revision `4481d270cc22fd5c4d1bb5df129622006ccd9234` into an ignored/external model directory.
@@ -33,7 +70,7 @@ Use a separate clean checkout under `/workspace` on the existing pod. Keep logs/
 
 ```sh
 npm --prefix csnbs/measure run campaign -- campaigns/llava-baseline-pilot.json --plan
-npm --prefix csnbs/measure run campaign -- campaigns/llava-baseline-pilot.json --output /workspace/rithvik-results/llava-baseline-pilot
+npm --prefix csnbs/measure run campaign -- campaigns/llava-baseline-pilot.json --output /workspace/measurement-results/llava-baseline-pilot
 ```
 
 A campaign stores an immutable schedule and mutable trial statuses. Re-running the identical specification skips completed trials and puts retries in new attempt directories. A failed trial stops the campaign; retain and diagnose it. After a hard crash, the runner recovers only a stale same-host lock whose recorded process is dead. Inspect and stop any surviving owned server first; an occupied endpoint prevents reuse. Do not remove a lock belonging to an active runner.
@@ -44,7 +81,7 @@ After collection stops, copy the whole campaign directory from the pod, includin
 
 ```sh
 python csnbs/export_campaign.py /tmp/copied-pod-campaign results/campaigns/2026-10-01/llava-baseline-pilot \
-  --source-root /workspace/rithvik-results/llava-baseline-pilot
+  --source-root /workspace/measurement-results/llava-baseline-pilot
 npm --prefix csnbs/measure run report -- ../../results/campaigns/2026-10-01/llava-baseline-pilot/campaign.json
 python csnbs/plot_campaign.py --report results/campaigns/2026-10-01/llava-baseline-pilot/report/report.json
 DATABASE_URL=postgresql://... npm --prefix csnbs/measure run ingest -- ../../results/campaigns/2026-10-01/llava-baseline-pilot/campaign.json

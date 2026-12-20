@@ -31,6 +31,15 @@ def report_run_kind(report: dict[str, Any]) -> str | None:
     return next(iter(kinds))
 
 
+def report_arrival(report: dict[str, Any]) -> str | None:
+    if report_run_kind(report) != "open-loop":
+        return None
+    arrivals = {report.get("arrival", "uniform"), *(run.get("arrival", "uniform") for run in report["runs"])}
+    if not arrivals <= {"uniform", "poisson"} or len(arrivals) != 1:
+        raise ValueError("Report arrival distributions must consistently identify uniform or poisson arrivals")
+    return next(iter(arrivals))
+
+
 def validate_report(report: Any) -> dict[str, Any]:
     """Fail visibly on incompatible evidence instead of silently dropping rows."""
     if not isinstance(report, dict) or report.get("schema") != "measurement-report" or report.get("schemaVersion") != 1:
@@ -75,6 +84,7 @@ def validate_report(report: Any) -> dict[str, Any]:
             _number(point.get("outstanding"), "Client outstanding", nullable=True)
             _number(point.get("latencyMs"), "Timeline latency", nullable=True)
     report_run_kind(report)
+    report_arrival(report)
     return report
 
 
@@ -117,6 +127,7 @@ def render_report(report: dict[str, Any], output_dir: Path, *, rate: float | Non
     run_kind = report_run_kind(report)
     open_loop = run_kind == "open-loop"
     isolated = run_kind == "isolated"
+    poisson = report_arrival(report) == "poisson"
     selected_rate, representatives = select_representatives(report, rate)
     import matplotlib
 
@@ -144,6 +155,8 @@ def render_report(report: dict[str, Any], output_dir: Path, *, rate: float | Non
                  bbox={"boxstyle": "round,pad=0.45", "facecolor": "#fff3e8" if integration else "#eef2f7", "edgecolor": "none"})
         if open_loop:
             selected_label = f"{selected_rate:g} requests/s" if selected_rate is not None else "no recorded rate"
+            if poisson:
+                selected_label += " nominal Poisson rate"
             selection_note = f"Throughput: every saved trial. Other panels: first recorded trial per variant at {selected_label}."
         else:
             mode_note = "Isolated serial requests: completion-paced, no offered arrival rate." if isolated else "Arrival mode unrecorded: no offered-load interpretation."
@@ -164,9 +177,9 @@ def render_report(report: dict[str, Any], output_dir: Path, *, rate: float | Non
                                    alpha=0.75, label=f"{variant} · {len(valid)} trial{'s' if len(valid) != 1 else ''}" if index == 0 else None)
         if report["runs"] and open_loop:
             maximum = max(run["rate"] for run in report["runs"])
-            throughput.plot([0, maximum], [0, maximum], color="#9ca3af", linestyle=":", linewidth=1, label="Offered rate (reference)")
+            throughput.plot([0, maximum], [0, maximum], color="#9ca3af", linestyle=":", linewidth=1, label="Nominal expected rate (reference)" if poisson else "Offered rate (reference)")
         if open_loop:
-            throughput.set(title="Successful throughput during the arrival window", xlabel="Offered requests / second", ylabel="Successful completions / second")
+            throughput.set(title="Successful throughput during the arrival window", xlabel="Nominal expected requests / second" if poisson else "Offered requests / second", ylabel="Successful completions / second")
         else:
             throughput.set(title="Serial successful completion rate" if isolated else "Saved successful completion rate", xlabel="Recorded trial sequence", ylabel="Successful completions / second (including drain)")
             throughput.xaxis.set_major_locator(MaxNLocator(integer=True))
@@ -182,6 +195,8 @@ def render_report(report: dict[str, Any], output_dir: Path, *, rate: float | Non
             throughput.text(0.02, 0.98, f"{missing_throughput} runs: saved completion rate unavailable", transform=throughput.transAxes, va="top", fontsize=8)
 
         representative_notes = []
+        if poisson:
+            representative_notes.append("Poisson windows end at the final scheduled arrival, before the final request can complete. Realized request rates and window lengths vary across seeds; the diagonal is a nominal expectation.")
         # Shared bin boundaries make per-run counts comparable; observations remain separate.
         all_latencies = [latency for run in representatives for latency in run["latenciesMs"]]
         histogram_bins = np.histogram_bin_edges(all_latencies, bins="auto") if all_latencies else [0, 1]

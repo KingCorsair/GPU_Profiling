@@ -189,9 +189,18 @@ def join_evidence(report: dict[str, Any], accuracy: dict[str, Any] | None = None
         evaluation = by_identity[canonical(execution_identity(run))]
         run_kind = run.get("runKind", report.get("runKind"))
         require(run_kind in (None, "open-loop", "isolated", "smoke"), "Unknown run kind")
+        arrival = run.get("arrival", "uniform") if run_kind in ("open-loop", "smoke") else None
+        require(arrival in (None, "uniform", "poisson"), "Unknown arrival distribution")
+        if arrival is not None and "arrival" in report:
+            require(report["arrival"] == arrival, "Report arrival distribution differs from run")
+        arrival_seed = run.get("arrivalSeed") if arrival == "poisson" else None
+        require(arrival != "poisson" or type(arrival_seed) is int and 0 <= arrival_seed <= 0xffffffff,
+                "Poisson arrival seed is missing or invalid")
         result["points"].append({
             "campaignId": report["campaignId"], "runId": run["runId"], "variant": run["variant"],
             "runKind": run_kind, "offeredRps": run["rate"] if run_kind in ("open-loop", "smoke") else None,
+            "arrival": arrival, "arrivalSeed": arrival_seed,
+            "arrivalRateSemantics": "nominal-expected" if arrival == "poisson" else "fixed" if arrival == "uniform" else None,
             "successfulThroughputWithinWindowRps": run["summary"]["successfulThroughputWithinWindowRps"],
             "p50Ms": run["summary"].get("successfulRequestLatencyMs", {}).get("p50"),
             "accuracy": evaluation["overall"]["accuracy"], "accuracySampleCount": evaluation["overall"]["sampleCount"],
@@ -216,7 +225,7 @@ def export_join(report_path: Path, accuracy_path: Path | None, output: Path) -> 
     result.update(generatedAtUtc=datetime.now(timezone.utc).isoformat(), inputs={"report": report_source, "accuracy": accuracy_source})
     output.mkdir(parents=True, exist_ok=False)
     (output / "accuracy-throughput.json").write_text(json.dumps(result, indent=2, allow_nan=False) + "\n")
-    fields = ["campaignId", "runId", "variant", "runKind", "offeredRps", "successfulThroughputWithinWindowRps", "p50Ms",
+    fields = ["campaignId", "runId", "variant", "runKind", "offeredRps", "arrival", "arrivalSeed", "arrivalRateSemantics", "successfulThroughputWithinWindowRps", "p50Ms",
               "accuracy", "accuracySampleCount", "evaluationId", "evaluationSplitSha256", "requestsSha256", "scope"]
     with (output / "accuracy-throughput.csv").open("w", newline="") as handle:
         writer = csv.DictWriter(handle, fieldnames=fields, lineterminator="\n")

@@ -3,6 +3,7 @@ import asyncio
 from contextlib import ExitStack, nullcontext
 import os
 from pathlib import Path
+import runpy
 import subprocess
 import sys
 import tempfile
@@ -11,6 +12,63 @@ import unittest
 from unittest.mock import patch
 
 from csnbs import server
+
+
+class ModelThreadConfigurationTests(unittest.TestCase):
+    def start_server(self, value=None, mode="model"):
+        events = []
+        configured = {"threads": 48}
+
+        def set_threads(count):
+            events.append(("set_threads", count))
+            configured["threads"] = count
+
+        model = SimpleNamespace(
+            eval=lambda: events.append(("eval", configured["threads"])),
+            parameters=lambda: iter([SimpleNamespace(dtype="float16")]),
+        )
+
+        def load_model(*args, **kwargs):
+            events.append(("load_model", configured["threads"]))
+            return object(), model, object(), None
+
+        modules = {
+            "benchmark_metadata": SimpleNamespace(
+                collect_provenance=lambda: {"source": {}, "hardware": {}, "runtime": {}},
+                checkpoint_provenance=lambda path: None,
+            ),
+            "torch": SimpleNamespace(set_num_threads=set_threads, get_num_threads=lambda: configured["threads"]),
+            "llava.mm_utils": SimpleNamespace(get_model_name_from_path=lambda path: "test-model"),
+            "llava.model.builder": SimpleNamespace(load_pretrained_model=load_model),
+            "llava.utils": SimpleNamespace(disable_torch_init=lambda: events.append(("disable_init", configured["threads"]))),
+        }
+        with patch.dict(os.environ, {"SERVER_MODE": mode, "EXTENDED_HTTP_OBSERVATIONS": "0"}), patch.dict(sys.modules, modules):
+            if value is None:
+                os.environ.pop("TORCH_THREADS", None)
+            else:
+                os.environ["TORCH_THREADS"] = value
+            namespace = runpy.run_path(str(Path(server.__file__).resolve()))
+            health = asyncio.run(namespace["health"]())
+        return events, health.configuration
+
+    def test_default_and_override_apply_before_model_initialization(self):
+        for value, expected in [(None, 4), ("2", 2), ("8", 8)]:
+            with self.subTest(value=value):
+                events, configuration = self.start_server(value)
+                self.assertEqual(events, [("set_threads", expected), ("disable_init", expected),
+                                          ("load_model", expected), ("eval", expected)])
+                self.assertEqual(configuration["torch_num_threads"], expected)
+                self.assertEqual(configuration["implementation"], "vispruner-vendored-blocking-v1")
+
+    def test_invalid_model_thread_setting_fails_before_model_initialization(self):
+        for value in ["", "0", "-1", "1.5", "many"]:
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, "TORCH_THREADS must be a positive integer"):
+                self.start_server(value)
+
+    def test_fake_mode_does_not_configure_torch_or_validate_unused_setting(self):
+        events, configuration = self.start_server("unused", mode="fake")
+        self.assertEqual(events, [])
+        self.assertIsNone(configuration["torch_num_threads"])
 
 
 class MetricsContractTests(unittest.TestCase):

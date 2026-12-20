@@ -4,6 +4,16 @@ The TypeScript measurement pipeline, PostgreSQL storage, reports, benchmark UI a
 
 ## Implemented and verified
 
+**November 11 maintenance:** reviewed GitHub `main` at `3f7c488` and Amay's
+October 25 requests. The current measurement branch has not been integrated into
+`main`; the newer WP6 study used the older harness. Added the model server's
+four-thread default and fixed resource-monitor shutdown backlog, with CPU-only
+regression checks. After Rithvik's confirmation, added seeded Poisson arrivals
+with a fixed request count, paired replay and schedule verification. These
+changes have not been GPU-validated or deployed.
+The [upstream review](measure/NOV11_REVIEW.md) records the branch difference,
+WP6 sign-off limitations, completed requests, and outstanding work.
+
 | Area | Delivered behavior and evidence |
 |---|---|
 | Reproducible traffic | Absolute open-loop arrivals, completed warmup/settling, seeded category-balanced question order, fixed measured budgets, request IDs and separate latency/lateness clocks. Behavioral tests include overlap, failures, timeout, interruption and isolated HTTP boundaries. |
@@ -44,9 +54,11 @@ Queue admission, batching/padding, exact KV-cache allocation, new GPU prefill/de
 
 Capacity screens describe fixed windows. They do not establish a precise sustainable ceiling or a latency SLO; no SLO was supplied. The output-policy follow-up is descriptive and has two paired blocks per workload, so its optimization comparisons remain inconclusive. GPU p99 is not claimed. A broader workload/rate study or finer boundary resolution is a new explicitly budgeted experiment.
 
+The [draft capacity follow-up](measure/FOLLOWUP_PROTOCOL.md) proposes longer repeated rate windows and an actual-output-length preflight. It is unexecuted: its SLO and GPU budget are unset. The [primary accuracy handoff](measure/accuracy-handoff.md#current-handoff) now points directly to both October execution identities and the commands for joining a future owner-validated aggregate.
+
 ## Run and inspect
 
-Start with [the measurement README](measure/README.md), [clock/record contracts](measure/contracts.md), [methodology](measure/methodology.md) and [database instructions](measure/db/README.md). The dashboard runs with `npm --prefix csnbs/frontend run dev`; production data/build uses `npm --prefix csnbs/frontend run build`.
+Start with [the project overview](../README.md), [the measurement README](measure/README.md), [clock/record contracts](measure/contracts.md), [methodology](measure/methodology.md) and [database instructions](measure/db/README.md). The dashboard runs with `npm --prefix csnbs/frontend run dev`; production data/build uses `npm --prefix csnbs/frontend run build`. Its landing view presents the project overview with explicitly synthetic UI fixtures; the real October results, September study and run archive are available separately.
 
 GPU source for the primary and isolated experiments is clean commit `356df7d66f7cf4c7524c93d7c9d373e2b920fbfc`. Optional observation follow-ups use clean commit `e90148c647c62eb8dbc1a856f5cd96e44bd6f202`. Both are separate checkouts under `/workspace`; results stay outside them during collection. Only owned model processes are terminated. The shared pod and shared checkout are preserved.
 

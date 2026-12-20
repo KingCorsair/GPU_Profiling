@@ -5,6 +5,7 @@ import { createServer, type IncomingMessage, type ServerResponse } from "node:ht
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
+import { buildArrivalOffsets, plannedDurationSeconds } from "./arrivals.js";
 import {
   buildWorkloadOrder, createJournal, describeWorkload, loadDataset, parseLoadConfig,
   percentile, runLoad, summarizeRun, summarizePercentiles, validateConfig,
@@ -19,6 +20,11 @@ function config(endpoint = "http://127.0.0.1:1/infer", overrides: Partial<LoadCo
   return { endpoint, requestsPerSecond: 100, durationSeconds: 0.12, measuredRequests: 12,
     timeoutMs: 1000, datasetPath: "fixture.json", warmupRequests: 0, seed: 7, settleMs: 0,
     runKind: "open-loop", outputDir: tmpdir(), runDeadlineMs: null, ...overrides };
+}
+function poissonConfig(endpoint?: string, overrides: Partial<LoadConfig> = {}): LoadConfig {
+  const result = config(endpoint, { arrival: "poisson", arrivalSeed: 42, ...overrides });
+  result.durationSeconds = plannedDurationSeconds(result);
+  return result;
 }
 async function service(t: TestContext, handler: (req: IncomingMessage, res: ServerResponse) => void): Promise<string> {
   const server = createServer(handler);
@@ -62,6 +68,23 @@ test("seeded order balances category prefixes and visits each record once per co
   assert.deepEqual(description.measuredCategoryCounts, { counting: 8, spatial: 8, ocr: 8 });
   assert.equal(description.completeDatasetCycles, 2);
   assert.throws(() => buildWorkloadOrder([], 1, 1), /empty/);
+});
+
+test("Poisson CLI freezes a count and seeded variable window, with an independent arrival seed", () => {
+  const base = ["--endpoint", "http://localhost/infer", "--rps", "100", "--requests", "12", "--dataset", "dev.json", "--arrival", "poisson", "--seed", "7"];
+  const defaultSeed = parseLoadConfig(base);
+  assert.equal(defaultSeed.arrival, "poisson"); assert.equal(defaultSeed.arrivalSeed, 7);
+  assert.equal(defaultSeed.durationSeconds, plannedDurationSeconds(defaultSeed));
+  assert.notEqual(defaultSeed.durationSeconds, 12 / 100);
+  const differentSeed = parseLoadConfig([...base, "--arrival-seed", "42"]);
+  assert.equal(differentSeed.seed, 7); assert.equal(differentSeed.arrivalSeed, 42);
+  assert.notEqual(defaultSeed.durationSeconds, differentSeed.durationSeconds);
+  assert.throws(() => parseLoadConfig([...base, "--duration", "0.12"]), /do not accept --duration/);
+  assert.throws(() => parseLoadConfig(["--endpoint", "http://localhost/infer", "--rps", "100", "--duration", "1", "--dataset", "dev.json", "--arrival", "poisson"]), /require --requests/);
+  assert.throws(() => parseLoadConfig([...base, "--run-kind", "isolated"]), /completion-paced isolated/);
+  assert.throws(() => parseLoadConfig([...base, "--arrival-seed", "-1"]), /arrival seed/);
+  assert.throws(() => validateConfig({ ...differentSeed, durationSeconds: 0.12 }), /seeded Poisson arrival window/);
+  assert.throws(() => validateConfig(config(undefined, { arrivalSeed: 42 })), /only supported for poisson/);
 });
 
 test("dataset preloading preserves IDs/categories and rejects malformed or duplicate records", async (t) => {
@@ -122,6 +145,47 @@ test("open-loop overlaps slow responses while isolated diagnostic intentionally 
   assert.equal(maximum, 1);
   assert.ok(isolated.results[1]!.sentAtMs! >= isolated.results[0]!.completedAtMs);
   assert.equal(isolated.plannedEndMs, isolated.finishedMs);
+});
+
+test("Poisson arrivals retain their seeded deadlines after drained warmup and overlap slow work", async (t) => {
+  let active = 0, maximum = 0;
+  const endpoint = await service(t, (req, res) => {
+    active++; maximum = Math.max(maximum, active);
+    setTimeout(() => { active--; answer(req, res); }, 60);
+  });
+  const settings = poissonConfig(endpoint, { measuredRequests: 12, requestsPerSecond: 200, warmupRequests: 2, settleMs: 20 });
+  const offsets = buildArrivalOffsets(settings);
+  const run = await runLoad(settings, payloads);
+  const warmupEnd = Math.max(...run.warmupResults.map((row) => row.completedAtMs));
+  assert.equal(run.status, "complete"); assert.equal(run.results.length, 12);
+  assert.ok(run.plannedStartMs >= warmupEnd + 18);
+  assert.ok(run.warmupResults[1]!.sentAtMs! >= run.warmupResults[0]!.completedAtMs);
+  run.results.forEach((row, index) => {
+    assert.ok(Math.abs(row.scheduledAtMs - run.plannedStartMs - offsets[index]!) < 1e-6);
+    assert.ok(row.sentAtMs! >= row.scheduledAtMs);
+    assert.equal(row.outcome, "success");
+  });
+  assert.ok(maximum >= 3, `expected overlapping Poisson requests, saw ${maximum}`);
+  assert.ok(run.results[1]!.sentAtMs! < run.results[0]!.completedAtMs);
+  assert.ok(Math.abs(run.plannedEndMs - run.results.at(-1)!.scheduledAtMs) < 1e-6);
+  assert.deepEqual(run.results.map((row) => row.workloadIndex), buildWorkloadOrder(payloads, 12, settings.seed));
+});
+
+test("an early Poisson abort journals every planned cancellation with its original future deadline", async (t) => {
+  const directory = await temp(t), journal = await createJournal(directory);
+  const settings = poissonConfig(undefined, { requestsPerSecond: 0.001, runDeadlineMs: 5 });
+  const offsets = buildArrivalOffsets(settings);
+  const run = await runLoad(settings, payloads, { runId: "poisson-aborted", onResult: journal.append });
+  const stored = await journal.finish();
+  const rows = (await readFile(join(directory, "requests.jsonl"), "utf8")).trim().split("\n").map((line) => JSON.parse(line) as RequestResult);
+  assert.equal(run.status, "aborted"); assert.match(run.stopReason!, /deadline/);
+  assert.equal(stored.count, 12); assert.equal(rows.length, 12);
+  assert.equal(new Set(rows.map((row) => row.requestId)).size, 12);
+  rows.forEach((row, index) => {
+    assert.equal(row.outcome, "cancelled"); assert.equal(row.sentAtMs, null);
+    assert.ok(Math.abs(row.scheduledAtMs - run.plannedStartMs - offsets[index]!) < 1e-6);
+    assert.ok(row.completedAtMs < row.scheduledAtMs);
+  });
 });
 
 test("measured workload identity and sequence stay identical when RPS changes", async (t) => {

@@ -1,15 +1,28 @@
-import { useEffect, useState } from 'react';
+import { lazy, Suspense, useEffect, useState } from 'react';
 import { Moon, Sun } from 'lucide-react';
 import { CartesianGrid, Line, LineChart, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts';
 import { parseCampaign } from './campaign';
 import type { Campaign } from './campaign';
 import RunArchive from './RunArchive';
+import CurrentStudy from './CurrentStudy';
+import PublicPreviewNote from './PublicPreviewNote';
+import ProjectOverview from './ProjectOverview';
+import ShowcasePlayground from './ShowcasePlayground';
+import { DemoImageProvider } from './TokenImageDemo';
+
+const Playground = __LIVE_DEMO__ ? lazy(() => import('./LivePlayground')) : ShowcasePlayground;
 
 type Percentile = 'p50' | 'p95' | 'p99';
 type Theme = 'light' | 'dark' | 'system';
 const metricNames = { p50: 'Median', p95: 'p95', p99: 'p99' };
 const seconds = (value: number) => (value / 1000).toFixed(2);
-const colors = { baseline: '#8792a2', pruned: '#3773d1', offered: '#a2aab5' };
+const colors = { baseline: 'var(--chart-baseline)', pruned: 'var(--chart-pruned)', offered: 'var(--chart-offered)' };
+type View = 'overview' | 'playground' | 'october' | 'september' | 'archive';
+const views: { id: View; label: string }[] = [{ id: 'overview', label: 'Overview' }, { id: 'playground', label: 'Playground' }, { id: 'october', label: 'October study' }, { id: 'september', label: 'September study' }, { id: 'archive', label: 'Run archive' }];
+function readView(): View {
+  const value = window.location.hash.slice(2).split('?')[0];
+  return views.find((view) => view.id === value)?.id ?? 'overview';
+}
 
 function initialTheme(): Theme {
   try {
@@ -19,11 +32,8 @@ function initialTheme(): Theme {
   return 'system';
 }
 
-function Presentation({ data }: { data: Campaign }) {
-  const [view, setView] = useState<'study' | 'archive'>('study');
+function HistoricalStudy({ data }: { data: Campaign }) {
   const [percentile, setPercentile] = useState<Percentile>('p50');
-  const [theme, setTheme] = useState<Theme>(initialTheme);
-  const [dark, setDark] = useState(false);
   const baseline = data.series.find((series) => series.visualTokenNum === 576)!;
   const pruned = data.series.find((series) => series.visualTokenNum === 128)!;
   const control = baseline.runs.find((run) => run.offeredRps === 3)!;
@@ -45,19 +55,6 @@ function Presentation({ data }: { data: Campaign }) {
     { ...pruned.runs.find((other) => other.offeredRps === run.offeredRps)!, tokens: 128 },
   ]);
 
-  useEffect(() => {
-    const system = window.matchMedia('(prefers-color-scheme: dark)');
-    const apply = () => {
-      const isDark = theme === 'system' ? system.matches : theme === 'dark';
-      setDark(isDark);
-      document.documentElement.dataset.theme = isDark ? 'dark' : 'light';
-    };
-    apply();
-    try { localStorage.setItem('gpu-profiling-theme', theme); } catch { /* Optional preference. */ }
-    system.addEventListener('change', apply);
-    return () => system.removeEventListener('change', apply);
-  }, [theme]);
-
   const tickStyle = { fill: 'var(--muted)', fontSize: 13 };
   const tooltipStyle = { background: 'var(--paper)', border: '1px solid var(--line)', borderRadius: 6, color: 'var(--text)', fontSize: 14 };
   const chart = (throughput: boolean) => <div className="plot" role="img" aria-label={throughput ? 'Successful throughput against offered requests per second. Exact values are in Run details below.' : `${metricNames[percentile]} request latency against offered requests per second. Exact values are in Run details below.`}>
@@ -74,19 +71,12 @@ function Presentation({ data }: { data: Campaign }) {
     </ResponsiveContainer>
   </div>;
 
-  return <div className="page">
-    <a href="#main" className="skip-link">Skip to results</a>
-    <header className="site-header">
-      <a className="wordmark" href="#main">GPU <span>profiling</span></a>
-      <div className="header-right"><nav className="view-options" aria-label="Benchmark views"><button aria-pressed={view === 'study'} onClick={() => setView('study')}>Historical study</button><button aria-pressed={view === 'archive'} onClick={() => setView('archive')}>Run archive</button></nav><button className="theme-button" onClick={() => setTheme(dark ? 'light' : 'dark')} aria-label={`Switch to ${dark ? 'light' : 'dark'} theme`} title={`Switch to ${dark ? 'light' : 'dark'} theme`}>{dark ? <Sun size={17} /> : <Moon size={17} />}</button></div>
-    </header>
-
-    <main id="main">
-      {view === 'archive' ? <RunArchive /> : <>
+  return <>
       <section className="intro" aria-labelledby="page-title">
-        <p className="study-label">LLaVA-1.5-7B / VisPruner</p>
+        <p className="study-label">LLaVA-1.5-7B / VisPruner / September exploratory study</p>
         <h1 id="page-title">Visual token pruning<br /><span>under load.</span></h1>
         <p className="intro-copy">We kept 128 of the model’s 576 image tokens and measured latency and throughput as requests arrived.</p>
+        <p className="figure-note">This September study used one run per setting and preceded the repeated October campaign. Unmeasured comparisons below refer to this study.</p>
         <p className="setup-line">NVIDIA A40 <span>·</span> September 1, 2026 <span>·</span> Preliminary results</p>
       </section>
 
@@ -114,7 +104,7 @@ function Presentation({ data }: { data: Campaign }) {
       </section>
 
       <section className="comparison-section" aria-labelledby="comparison-title">
-        <div className="section-intro"><h2 id="comparison-title">The comparison so far</h2><p>Median latency reduction. Positive means faster.</p></div>
+        <div className="section-intro"><h2 id="comparison-title">September comparison</h2><p>Median latency reduction. Positive means faster.</p></div>
         <dl className="comparison-list">
           <div><dt>No pruning <span>576 tokens</span></dt><dd>0% <span>reference</span></dd></div>
           <div><dt>Stock VisPruner <span>no concurrent load</span></dt><dd className="unmeasured">Not measured</dd></div>
@@ -142,16 +132,14 @@ function Presentation({ data }: { data: Campaign }) {
             <p>0 failed requests in these saved summaries. Workload identity:</p><code className="workload-hash">{data.campaign.workloadId}</code>
           </div>
         </details>
+        {data.publicPreview && <PublicPreviewNote />}
         <div className="downloads"><span>Downloads</span><a href="/plots/vispruner_under_load.svg" download>Load plots (SVG)</a><a href="/plots/vispruner_under_load_story.svg" download>Comparison (SVG)</a><a href="/plots/vispruner_under_load.png" download>Load plots (PNG)</a><a href="/plots/vispruner_under_load_story.png" download>Comparison (PNG)</a><a href="/data/campaign.json" download>Source data</a></div>
         <p className="download-note">The original figures use these same runs; the workload and warmup notes above also apply.</p>
       </section>
-      </>}
-    </main>
-    <footer className="site-footer"><span>GPU Profiling</span><a href="#main">Back to top ↑</a></footer>
-  </div>;
+  </>;
 }
 
-export default function App() {
+function HistoricalStudyLoader() {
   const [data, setData] = useState<Campaign | null>(null);
   const [error, setError] = useState(false);
   const [attempt, setAttempt] = useState(0);
@@ -164,7 +152,55 @@ export default function App() {
       }).catch(() => { if (!abort.signal.aborted) setError(true); });
     return () => abort.abort();
   }, [attempt]);
-  if (error) return <main className="page-state"><h1>Couldn’t load the results.</h1><button onClick={() => { setError(false); setAttempt(attempt + 1); }}>Try again</button></main>;
-  if (!data) return <main className="page-state" aria-live="polite"><p>Loading results…</p></main>;
-  return <Presentation data={data} />;
+  if (error) return <section className="page-state"><h1>Couldn’t load the results.</h1><button onClick={() => { setError(false); setAttempt(attempt + 1); }}>Try again</button></section>;
+  if (!data) return <section className="page-state" aria-live="polite"><p>Loading results…</p></section>;
+  return <HistoricalStudy data={data} />;
+}
+
+
+export default function App() {
+  const [view, setView] = useState<View>(readView);
+  const [theme, setTheme] = useState<Theme>(initialTheme);
+  const [dark, setDark] = useState(false);
+  useEffect(() => {
+    const navigate = () => setView(readView());
+    window.addEventListener('hashchange', navigate);
+    return () => window.removeEventListener('hashchange', navigate);
+  }, []);
+  useEffect(() => {
+    document.title = `${views.find((item) => item.id === view)!.label} · GPU Profiling`;
+    // Archive restores focus to a selected run when its asynchronous data arrives.
+    window.scrollTo({ top: 0, behavior: 'instant' });
+    document.getElementById('main')?.focus({ preventScroll: true });
+  }, [view]);
+  useEffect(() => {
+    const system = window.matchMedia('(prefers-color-scheme: dark)');
+    const apply = () => {
+      const isDark = theme === 'system' ? system.matches : theme === 'dark';
+      setDark(isDark);
+      document.documentElement.dataset.theme = isDark ? 'dark' : 'light';
+    };
+    apply();
+    try { localStorage.setItem('gpu-profiling-theme', theme); } catch { /* Optional preference. */ }
+    system.addEventListener('change', apply);
+    return () => system.removeEventListener('change', apply);
+  }, [theme]);
+
+
+  return <div className="page">
+    <a href="#main" className="skip-link" onClick={(event) => { event.preventDefault(); document.getElementById('main')?.focus(); }}>Skip to content</a>
+    <header className="site-header">
+      <a className="wordmark" href="#/overview">GPU <span>profiling</span></a>
+      <div className="header-right">
+        <nav className="view-options" aria-label="Project navigation">
+          {views.map((item) => <a href={`#/${item.id}`} key={item.id} aria-current={view === item.id ? 'page' : undefined}>{item.label}</a>)}
+        </nav>
+        <button className="theme-button" onClick={() => setTheme(dark ? 'light' : 'dark')} aria-label={`Switch to ${dark ? 'light' : 'dark'} theme`} title={`Switch to ${dark ? 'light' : 'dark'} theme`}>{dark ? <Sun size={17} /> : <Moon size={17} />}</button>
+      </div>
+    </header>
+    <DemoImageProvider><main id="main" tabIndex={-1}>
+      {view === 'overview' ? <ProjectOverview /> : view === 'playground' ? <Suspense fallback={<section className="page-state" aria-live="polite">Loading Playground…</section>}><Playground /></Suspense> : view === 'october' ? <CurrentStudy /> : view === 'september' ? <HistoricalStudyLoader /> : <RunArchive />}
+    </main></DemoImageProvider>
+    <footer className="site-footer"><span>GPU <span className="footer-accent">Profiling</span></span><a href="https://github.com/KingCorsair/GPU_Profiling">Source code ↗</a><button onClick={() => { window.scrollTo({ top: 0, behavior: 'instant' }); document.querySelector<HTMLAnchorElement>('.wordmark')?.focus({ preventScroll: true }); }}>Back to top ↑</button></footer>
+  </div>;
 }

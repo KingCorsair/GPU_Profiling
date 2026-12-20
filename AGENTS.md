@@ -21,17 +21,19 @@ real serving conditions, and how much accuracy we lose.
 beside it is about 8. Almost all inference cost is the image. Published methods (FastV,
 VisPruner / FasterVLM) show most of those tokens are redundant.
 
-Two gaps nobody has closed:
+Two questions to measure in this project:
 
-1. **FastV's released code masks tokens rather than removing them.** The authors state this
-   in their repo — real in-place dropping is listed as future work. Masked tokens still sit
-   in the tensor and still consume compute. The accuracy results are valid; the speedup is
-   not demonstrated. (VisPruner, which we use, does real removal via boolean-mask indexing.)
-2. **Nobody has measured this under concurrent load.** Papers benchmark single requests or
-   fixed offline batches. Production means concurrency, queueing, KV cache pressure, and
-   mixed-length traffic — and pruning interacts with all of them. In particular, pruned
-   sequences have different lengths, and standard batching pads to the longest, destroying
-   much of the saving.
+1. **Which implementation actually removes tokens?** FastV's official repository provides
+   a masking-based evaluation path and an
+   [in-place token-dropping latency experiment](https://github.com/pkunlp-icler/FastV#latency-experiment-reproduction).
+   Masked tokens remain in the tensor; a masked control must name its exact path/revision
+   and must not stand in for all FastV implementations. The vendored VisPruner path uses
+   boolean-mask indexing for removal.
+2. **How much benefit survives this serving workload?** Concurrent arrivals introduce
+   queueing and resource pressure; batching and mixed-length traffic can change the
+   result further. Our October campaign measures concurrent HTTP arrivals against the
+   recorded batch-one path, not continuous batching. We do not claim that nobody has
+   studied this question; a universal novelty claim requires a current literature review.
 
 **The deliverable:** one chart — accuracy against measured throughput — plus an honest
 writeup of where the published claims held and where they didn't.
@@ -83,7 +85,9 @@ light-pruning setting. Everything is normalised against it.
 **Primary method:** VisPruner / FasterVLM — uses `[CLS]` attention in the vision encoder to
 rank visual tokens, prunes before the LLM. FlashAttention-compatible, and does real removal.
 
-**Control:** FastV, run as released (masked), to demonstrate the FLOP-vs-time gap.
+**Planned control:** FastV's explicitly identified masking path, to test the FLOP-vs-time
+gap. Pin its implementation/revision separately from the released in-place-dropping path.
+This control is not part of the completed October measurement campaign.
 
 **Two tunable parameters:**
 - `visual_token_num` — total tokens kept. Drives speed. Amay's axis.
@@ -94,7 +98,7 @@ Sweep one at a time. Changing both makes results uninterpretable.
 
 **Reference repos** (read-only, kept outside the tracked tree):
 - https://github.com/Theia-4869/VisPruner
-- https://github.com/chenllliang/FastV
+- https://github.com/pkunlp-icler/FastV
 
 ---
 
@@ -212,11 +216,13 @@ upper bound on the benefit, not the general answer.** Say so explicitly in any w
 **Variable-length batching** — the biggest gap between paper claims and serving reality.
 Different images keep different token counts. Standard batching pads to the longest, so a
 request pruned to 300 tokens in a batch padded to 900 costs full price. Fix with length
-bucketing or a packed layout. No paper hits this because papers run one request at a time.
+bucketing or a packed layout. This is a planned serving comparison; the October batch-one
+campaign does not test padding or establish a literature-wide gap.
 
 **KV cache** — grows with batch × context. Memory, not compute, caps batch size in practice.
-Fewer visual tokens means a smaller cache means more concurrent requests fit — a throughput
-win papers don't report.
+Fewer visual tokens can reduce cache requirements and permit more concurrent requests.
+That potential benefit requires measured KV allocation and concurrency evidence; the
+current campaign does not establish it.
 
 ---
 

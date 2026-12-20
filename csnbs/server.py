@@ -33,6 +33,14 @@ if _extended_flag not in ("0", "1"):
 EXTENDED_HTTP_OBSERVATIONS = _extended_flag == "1"
 if not 1 <= VISUAL_TOKEN_NUM <= 576 or MAX_NEW_TOKENS < 1:
     raise ValueError("invalid visual token or output token budget")
+TORCH_THREADS = None
+if MODE == "model":
+    try:
+        _requested_torch_threads = int(os.environ.get("TORCH_THREADS", "4"))
+    except ValueError:
+        raise ValueError("TORCH_THREADS must be a positive integer") from None
+    if _requested_torch_threads < 1:
+        raise ValueError("TORCH_THREADS must be a positive integer")
 PROVENANCE = collect_provenance()
 
 DEFAULT_MODEL_PATH = (
@@ -52,6 +60,13 @@ model = None
 image_processor = None
 
 if MODE == "model":
+    import torch
+
+    # RunPod can expose more host CPUs than this container's CPU quota. Pin the
+    # intra-op pool before model work to avoid oversubscribing that quota.
+    torch.set_num_threads(_requested_torch_threads)
+    TORCH_THREADS = torch.get_num_threads()
+
     from llava.mm_utils import get_model_name_from_path
     from llava.model.builder import load_pretrained_model
     from llava.utils import disable_torch_init
@@ -299,6 +314,7 @@ async def health() -> HealthResponse:
             "implementation": "vispruner-vendored-blocking-v1" if MODE == "model" else "fake-async-v1",
             "visual_token_num": VISUAL_TOKEN_NUM, "important_ratio": 0.5,
             "max_new_tokens": MAX_NEW_TOKENS, "do_sample": False, "use_cache": True,
+            "torch_num_threads": TORCH_THREADS if MODE == "model" else None,
             "eos_policy": "natural", "prompt_template": "llava_v1", "batch_size": 1,
             "dtype": str(next(model.parameters()).dtype) if _model_loaded() else None,
             "instrumentation": "handler-stage-token-observations-v2" if EXTENDED_HTTP_OBSERVATIONS else "handler-service-wall-v1",

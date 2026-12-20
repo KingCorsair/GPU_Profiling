@@ -39,6 +39,20 @@ def fixture():
 
 
 class JoinTests(unittest.TestCase):
+    def test_poisson_points_preserve_arrival_identity_and_nominal_rate_semantics(self):
+        report, accuracy = fixture()
+        report["arrival"] = "poisson"
+        report["runs"][0].update(arrival="poisson", arrivalSeed=123)
+        point = join_evidence(report, accuracy)["points"][0]
+        self.assertEqual((point["arrival"], point["arrivalSeed"], point["arrivalRateSemantics"]),
+                         ("poisson", 123, "nominal-expected"))
+        report["runs"][0]["arrivalSeed"] = None
+        with self.assertRaisesRegex(ValueError, "arrival seed"):
+            join_evidence(report, accuracy)
+        report["runs"][0]["arrival"] = "uniform"
+        with self.assertRaisesRegex(ValueError, "distribution differs"):
+            join_evidence(report, accuracy)
+
     def test_pending_contains_no_accuracy_points_or_scores(self):
         report, _ = fixture()
         pending = join_evidence(report)
