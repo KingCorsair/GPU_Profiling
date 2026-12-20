@@ -3,8 +3,9 @@ import { createServer as createHTTPServer } from 'node:http';
 import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
 import { randomBytes } from 'node:crypto';
 import { Readable } from 'node:stream';
+import { parseEnv } from 'node:util';
 import { fileURLToPath } from 'node:url';
-import { createServer as createViteServer, loadEnv } from 'vite';
+import { createServer as createViteServer } from 'vite';
 import { handleLiveRequest, LiveAdmission, LIVE_LIMITS, runpodEndpoint } from '../gateway/worker.ts';
 import type { DurableStorage, GatewayEnv } from '../gateway/worker.ts';
 
@@ -38,7 +39,17 @@ class LocalStorage implements DurableStorage {
 }
 
 const directory = fileURLToPath(new URL('../', import.meta.url));
-const settings = { ...loadEnv('development', directory, ''), ...process.env };
+// Vite debug logging prints the values returned by loadEnv. Read private
+// gateway settings separately, keeping development file and shell precedence.
+const localSettings: Record<string, string> = {};
+for (const name of ['.env', '.env.local', '.env.development', '.env.development.local']) {
+  try {
+    Object.assign(localSettings, parseEnv(await readFile(new URL('../' + name, import.meta.url), 'utf8')));
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+  }
+}
+const settings: NodeJS.ProcessEnv = { ...localSettings, ...process.env };
 const port = Number(settings.LIVE_DEV_PORT || '5180');
 if (!Number.isInteger(port) || port < 1024 || port > 65535 || port === 8787) throw new Error('LIVE_DEV_PORT must be an available port from 1024 to 65535, other than 8787.');
 const upstream = settings.LIVE_LOCAL_UPSTREAM_URL?.trim();
