@@ -4,6 +4,7 @@ import { ImagePicker, TokenImage, useDemoImage } from './TokenImageDemo';
 import { generateLiveAnswer, LiveDemoError, readLiveConfig, warmLiveModel } from './live-api';
 import { imagePayload, matchingExecution } from './live-validation';
 import type { LiveAnswer, LiveGatewayConfig, LiveGenerateInput, LiveModelConfig } from './live-contract';
+import { RUNPOD_ALLOWANCE } from './live-contract';
 import Turnstile from './Turnstile';
 import './playground.css';
 import './live-playground.css';
@@ -216,7 +217,10 @@ export default function LivePlayground() {
       {operation !== 'warming' && operation !== 'generating' && <button className="play-secondary-button" type="button" disabled={busy || retryWait > 0 || (awaitingStart && !verified)} onClick={() => void reconnect()}><RefreshCw size={14} aria-hidden="true" />{operation === 'connecting' ? 'Connecting…' : retryWait > 0 ? 'Wait before retrying' : awaitingStart ? 'Start GPU' : ready ? 'Reconnect' : 'Try connecting'}</button>}
     </section>
     {gateway?.local_development && <p className="live-local-note">Local development · visitor verification is disabled by the local gateway.</p>}
-    {gateway?.provider === 'runpod' && <p className="live-local-note">RunPod Serverless · Each startup or answer reserves $0.25 of the $5 monthly demo allowance. Running a question sends your image and prompt to RunPod. Use a still image up to 4,096 pixels per side.</p>}
+    {gateway?.provider === 'runpod' && <p className="live-local-note">
+      RunPod Serverless · Each startup or question reserves ${(RUNPOD_ALLOWANCE.runpodReservationCents / 100).toFixed(2)} of the ${RUNPOD_ALLOWANCE.runpodMonthlyCents / 100} monthly demo allowance, even if it fails.
+      Actual RunPod charges can differ. Running a question sends your image and prompt to RunPod. Use a still image up to 4,096 pixels per side.
+    </p>}
     {gateway?.enabled && !gateway.local_development && gateway.turnstile_site_key && <Turnstile siteKey={gateway.turnstile_site_key} resetKey={verificationKey} onToken={setVerification} />}
     {!ready && operation !== 'generating' && <p className="live-fallback"><a href="#/october">Explore the measured October study <ArrowRight size={14} aria-hidden="true" /></a><span>The study is available while the live model is offline or starting.</span></p>}
 

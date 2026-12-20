@@ -1,6 +1,12 @@
 /** Public live-demo contract. Values describe individual requests, never benchmark evidence. */
 export type LiveState = 'OFF' | 'STARTING' | 'READY' | 'BUSY';
 
+// Each gateway reserves this allowance before submission. Only RunPod knows the billed amount.
+export const RUNPOD_ALLOWANCE = {
+  runpodMonthlyCents: 1_000,
+  runpodReservationCents: 25,
+} as const;
+
 export type LiveModelConfig = {
   server_mode: 'model' | 'fake';
   state: LiveState;
