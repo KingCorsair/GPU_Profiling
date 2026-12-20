@@ -5,7 +5,8 @@ ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1 \
 WORKDIR /app
 RUN apt-get update && apt-get install -y --no-install-recommends libgomp1 && \
     rm -rf /var/lib/apt/lists/*
-RUN python -m pip install --no-cache-dir \
+# Accelerate 0.21 imports distutils.util, supplied by setuptools on Python 3.12.
+RUN python -m pip install --no-cache-dir setuptools==80.9.0 \
         torch==2.2.2 torchvision==0.17.2 numpy==1.26.4 accelerate==0.21.0 \
         transformers==4.37.2 huggingface-hub==0.36.2 sentencepiece==0.2.0 \
         protobuf==5.29.5 pillow==11.3.0 fastapi==0.141.1 runpod==1.7.13 && \
