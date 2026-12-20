@@ -1,4 +1,5 @@
 import type { LiveAnswer, LiveGatewayConfig, LiveGenerateInput, LiveModelConfig } from '../src/live-contract';
+import { RUNPOD_ALLOWANCE } from '../src/live-contract';
 
 /** Kept structural so the same gateway can run on loopback without Cloudflare tooling. */
 export interface DurableStorage {
@@ -39,10 +40,7 @@ export const LIVE_LIMITS = {
   admissionLeaseMs: 240_000,
   modelConfigLifetimeMs: 10 * 60_000,
   idempotencyLifetimeMs: 48 * 60 * 60_000,
-  // Conservative per-call allowance for one A40 flex worker. This is an
-  // admission limit, not an observation of the provider's actual invoice.
-  runpodMonthlyCents: 500,
-  runpodReservationCents: 25,
+  ...RUNPOD_ALLOWANCE,
   generate: { browser: 5, ip: 10, global: 100 },
   warmup: { browser: 3, ip: 6, global: 50 },
   browserBurstMs: 3_000,
