@@ -1,0 +1,34 @@
+name: Build RunPod Serverless worker
+on:
+  workflow_dispatch:
+  push:
+    branches: [runpod-serverless]
+    paths:
+      - '.github/workflows/runpod.yml'
+      - 'csnbs/Dockerfile.runpod*'
+      - 'csnbs/runpod_worker.py'
+      - 'csnbs/server.py'
+      - 'csnbs/benchmark_metadata.py'
+      - 'vis_pruner_copy/llava/**/*.py'
+
+permissions:
+  contents: read
+jobs:
+  worker:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: csnbs/Dockerfile.runpod
+          platforms: linux/amd64
+          build-args: GIT_COMMIT=${{ github.sha }}
+          push: true
+          tags: kingcorsair/gpu_profiling_project:runpod-${{ github.sha }}
