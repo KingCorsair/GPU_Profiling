@@ -3,6 +3,9 @@ dist/
 public/data/*
 public/plots/*
 *.local
+.env
+.env.*
+!.env.example
 dist-share/
 .vercel/
 dist-live/

@@ -98,13 +98,19 @@ Cloudflare-compatible gateway on loopback port 8787. It does not deploy anything
 or start a GPU. Without a configured local model service, the interface reports
 that live inference is unavailable and links to the saved studies.
 
-Use [.env.example](.env.example) to configure an optional loopback model connection
-in the ignored `.env.local`, then restart the local server. Leave the connection
-unset to inspect the unavailable-service state without model requests.
-The [gateway setup](gateway/README.md) documents Turnstile, request limits,
-deployment settings, and the backend's required lifecycle controls. A compatible
-model service must implement `/warmup` and `/generate` using the
-[shared request and response types](src/live-contract.ts). The old fixed-setting
+Use the [RunPod Serverless guide](gateway/README.md#runpod-serverless) to deploy
+the custom LLaVA worker. Put the endpoint ID and restricted API key in the ignored
+`.env.local` following [.env.example](.env.example). Run
+`npm --prefix csnbs/frontend run runpod:check` to check access without submitting
+a job. Restart `dev:live` after changing settings. With `MODEL_PROVIDER=runpod`,
+select **Start GPU** to request a paid warmup. The gateway reserves 25 cents per
+warmup or answer, up to $5 per UTC month in one deployment. Actual provider
+billing is separate. Visiting the page alone submits no RunPod job.
+
+Alternatively, set only `LIVE_LOCAL_UPSTREAM_URL` for a local HTTP model
+implementing `/warmup` and `/generate` with the
+[shared request and response types](src/live-contract.ts). Leave the connection
+unset to inspect the unavailable state. The old fixed-setting
 `/health` and `/infer` client remains in source for reference and its contract
 tests, but is not the public live gateway.
 
