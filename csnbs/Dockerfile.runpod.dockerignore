@@ -1,0 +1,6 @@
+# Only these inputs can enter the Serverless build context.
+**
+!csnbs/benchmark_metadata.py
+!csnbs/server.py
+!csnbs/runpod_worker.py
+!vis_pruner_copy/llava/**/*.py

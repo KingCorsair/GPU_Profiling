@@ -1,0 +1,29 @@
+# Build for linux/amd64. PyTorch's Linux x86-64 wheels include the CUDA runtime.
+FROM python:3.12-slim-bookworm
+ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1 \
+    NVIDIA_VISIBLE_DEVICES=all NVIDIA_DRIVER_CAPABILITIES=compute,utility
+WORKDIR /app
+RUN apt-get update && apt-get install -y --no-install-recommends libgomp1 && \
+    rm -rf /var/lib/apt/lists/*
+RUN python -m pip install --no-cache-dir \
+        torch==2.2.2 torchvision==0.17.2 numpy==1.26.4 accelerate==0.21.0 \
+        transformers==4.37.2 huggingface-hub==0.36.2 sentencepiece==0.2.0 \
+        protobuf==5.29.5 pillow==11.3.0 fastapi==0.141.1 runpod==1.7.13 && \
+    python -m pip check
+
+# RunPod caches one model. Bundle the separate CLIP tower at the relative path
+# that LLaVA's config uses so worker startup needs no Hub requests.
+RUN python -c "from huggingface_hub import snapshot_download; name='openai/clip-vit-large-patch14-336'; snapshot_download(name, revision='ce19dc912ca5cd21c8a653c79e251e808ccabcd1', local_dir=name, allow_patterns=['config.json', 'preprocessor_config.json', 'pytorch_model.bin'])"
+ENV HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 \
+    PYTHONPATH=/app/vis_pruner_copy SERVER_MODE=model \
+    LLAVA_TIMING_FILE=/tmp/runpod-timing.json MODEL_PATH=/app/llava-v1.5-7b
+# Keep the directory name the model loader uses to select the LLaVA wrapper.
+RUN ln -s /runpod-volume/huggingface-cache/hub/models--liuhaotian--llava-v1.5-7b/snapshots/4481d270cc22fd5c4d1bb5df129622006ccd9234 "$MODEL_PATH"
+
+COPY vis_pruner_copy/llava/ vis_pruner_copy/llava/
+COPY csnbs/benchmark_metadata.py csnbs/server.py csnbs/runpod_worker.py csnbs/
+RUN python -c "import torch, runpod, csnbs.runpod_worker; from llava.model.builder import load_pretrained_model; assert torch.version.cuda == '12.1'; assert callable(runpod.serverless.start)"
+ARG GIT_COMMIT
+ENV GIT_COMMIT=${GIT_COMMIT}
+RUN python -c "import os, re; assert re.fullmatch('[a-f0-9]{40}', os.environ['GIT_COMMIT']), 'Pass --build-arg GIT_COMMIT=<full source SHA>'"
+CMD ["python", "-m", "csnbs.runpod_worker"]
