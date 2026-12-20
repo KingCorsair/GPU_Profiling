@@ -1,6 +1,6 @@
 /** Loopback only. The live Playground can start a paid GPU when explicitly configured. */
 import { createServer as createHTTPServer } from 'node:http';
-import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
 import { randomBytes } from 'node:crypto';
 import { Readable } from 'node:stream';
 import { fileURLToPath } from 'node:url';
@@ -23,7 +23,11 @@ class LocalStorage implements DurableStorage {
   async put<T>(key: string, value: T): Promise<void> {
     if (/^runpod-month-\d{4}-\d{2}$/.test(key)) {
       await mkdir(budgetDir, { recursive: true, mode: 0o700 });
-      await writeFile(new URL(key, budgetDir), JSON.stringify(value), { mode: 0o600, flush: true });
+      // Preserve the previous reservation if a write is interrupted. The
+      // single local gateway serializes updates before submitting GPU work.
+      const pending = new URL(key + '.tmp', budgetDir);
+      await writeFile(pending, JSON.stringify(value), { mode: 0o600, flush: true });
+      await rename(pending, new URL(key, budgetDir));
     } else this.values.set(key, structuredClone(value));
   }
   async delete(key: string): Promise<boolean> { return this.values.delete(key); }

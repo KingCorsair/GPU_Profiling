@@ -420,6 +420,27 @@ test('RunPod reserves at most $5 per UTC month across warmups, failures, day cha
   assert.equal(f.storage.entries.get('runpod-month-2027-01'), 25);
 });
 
+test('RunPod requires explicit confirmation of the full reservation before submitting', async () => {
+  for (const response of [{}, { admitted: false, reservedCents: 25 }, { admitted: true }, { admitted: true, reservedCents: 1 }]) {
+    const f = runpodFixture();
+    f.env.LIVE_LIMITER.get = () => ({ fetch: async () => Response.json(response) });
+    const cookie = await f.cookie();
+    assert.equal(await code(await f.send('warmup', { request_id: crypto.randomUUID() }, cookie)), 'gateway_unavailable');
+    assert.equal(f.calls.length, 0);
+  }
+});
+
+test('RunPod refuses corrupt counters and unsuccessful budget writes without contacting a GPU', async () => {
+  for (const value of [null, 2, -25, '25', 1.5, undefined]) {
+    const f = runpodFixture();
+    const cookie = await f.cookie();
+    if (value === undefined) f.storage.put = async () => { throw new Error('Storage unavailable'); };
+    else f.storage.entries.set('runpod-month-' + new Date().toISOString().slice(0, 7), value);
+    assert.equal(await code(await f.send('warmup', { request_id: crypto.randomUUID() }, cookie)), 'gateway_unavailable');
+    assert.equal(f.calls.length, 0);
+  }
+});
+
 test('RunPod rejects extra image markers before charging and keeps failed submissions reserved', async () => {
   const f = runpodFixture();
   const cookie = await f.cookie();
