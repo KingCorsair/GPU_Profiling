@@ -5,7 +5,7 @@ import { randomBytes } from 'node:crypto';
 import { Readable } from 'node:stream';
 import { fileURLToPath } from 'node:url';
 import { createServer as createViteServer, loadEnv } from 'vite';
-import { handleLiveRequest, LiveAdmission, runpodEndpoint } from '../gateway/worker.ts';
+import { handleLiveRequest, LiveAdmission, LIVE_LIMITS, runpodEndpoint } from '../gateway/worker.ts';
 import type { DurableStorage, GatewayEnv } from '../gateway/worker.ts';
 
 // The signed sessions and daily counters are temporary in development. Persist
@@ -125,7 +125,7 @@ try {
   const vite = await createViteServer({ root: directory, mode: 'live', server: { host: '127.0.0.1', port, strictPort: true } });
   await vite.listen();
   console.log(`Live Playground: http://127.0.0.1:${port}/#/playground`);
-  if (runpod) console.log('RunPod configured. Start GPU submits a paid warmup. Each GPU call reserves 25 cents of the $5 monthly allowance.');
+  if (runpod) console.log(`RunPod configured. Start GPU submits a paid warmup. Each GPU call reserves ${LIVE_LIMITS.runpodReservationCents} cents of the $${LIVE_LIMITS.runpodMonthlyCents / 100} monthly demo allowance.`);
   else console.log(upstream ? 'Local model connection configured; only visiting Playground can trigger model work.' : 'No model connected. The interface will show its unavailable-service state.');
   console.log('The local gateway does not provision cloud resources.');
   const stop = async () => { await vite.close(); gateway.closeAllConnections(); gateway.close(); };

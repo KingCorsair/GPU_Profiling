@@ -396,7 +396,7 @@ test('RunPod terminal failures are sanitized, free admission and cannot seed a g
   }
 });
 
-test('RunPod reserves at most $5 per UTC month across warmups, failures, day changes and restarts', async () => {
+test('RunPod stops at 40 reservations ($10) across warmups, day changes and restarts in a UTC month', async () => {
   const f = fixture(true);
   let now = Date.UTC(2026, 11, 5);
   const admit = async (i: number) => {
@@ -409,14 +409,17 @@ test('RunPod reserves at most $5 per UTC month across warmups, failures, day cha
     now += 4_000;
     return response;
   };
-  for (let i = 0; i < 20; i++) {
-    if (i === 10) now += 86_400_000;
+  for (let i = 0; i < 40; i++) {
+    if (i === 20) {
+      assert.equal(f.storage.entries.get('runpod-month-2026-12'), 500);
+      now += 86_400_000;
+    }
     assert.equal((await admit(i)).status, 200);
   }
-  assert.equal(f.storage.entries.get('runpod-month-2026-12'), 500);
-  assert.equal(await code(await admit(20)), 'monthly_limit');
+  assert.equal(await code(await admit(40)), 'monthly_limit');
+  assert.equal(f.storage.entries.get('runpod-month-2026-12'), 1_000);
   now = Date.UTC(2027, 0, 1);
-  assert.equal((await admit(22)).status, 200);
+  assert.equal((await admit(42)).status, 200);
   assert.equal(f.storage.entries.get('runpod-month-2027-01'), 25);
 });
 
@@ -451,7 +454,7 @@ test('RunPod rejects extra image markers before charging and keeps failed submis
   const key = [...f.storage.entries.keys()].find(k => k.startsWith('runpod-month-'))!;
   assert.equal(f.storage.entries.get(key), 25);
   f.advance();
-  f.storage.entries.set(key, 500);
+  f.storage.entries.set(key, 1_000);
   assert.equal(await code(await f.send('warmup', { request_id: crypto.randomUUID(), runpod: false }, cookie)), 'monthly_limit');
   assert.equal(f.calls.length, 1);
 });
