@@ -303,7 +303,10 @@ export async function handleLiveRequest(request: Request, env: GatewayEnv, depen
     const admission = await limiter(env, 'admit', { kind, request_id: raw.request_id, browser, ip: ipHash, runpod: runtime.runpod,
       ...(input ? { settings: { visual_token_num: input.visual_token_num, important_ratio: input.important_ratio, max_output_tokens: input.max_output_tokens } } : {}) });
     if (!admission.ok) return admission;
-    const admitted = await admission.json() as { config?: LiveModelConfig };
+    const admitted = await admission.json() as { admitted?: boolean; reservedCents?: number; config?: LiveModelConfig };
+    if (admitted?.admitted !== true || (runtime.runpod && admitted.reservedCents !== LIVE_LIMITS.runpodReservationCents)) {
+      throw new GatewayError(503, 'gateway_unavailable', 'Could not confirm the live demo allowance.');
+    }
     let upstreamCompleted = false;
     let resultConfig: LiveModelConfig | undefined;
     try {
@@ -419,7 +422,10 @@ export class LiveAdmission {
       const key = 'runpod-month-' + day.slice(0, 7);
       const stored = await this.state.storage.get<number>(key);
       const cents = stored === undefined ? 0 : stored;
-      if (!Number.isSafeInteger(cents) || cents < 0 || cents + LIVE_LIMITS.runpodReservationCents > LIVE_LIMITS.runpodMonthlyCents) {
+      if (!Number.isSafeInteger(cents) || cents < 0 || cents % LIVE_LIMITS.runpodReservationCents !== 0) {
+        throw new GatewayError(503, 'gateway_unavailable', 'Could not verify the live demo allowance.');
+      }
+      if (cents + LIVE_LIMITS.runpodReservationCents > LIVE_LIMITS.runpodMonthlyCents) {
         throw new GatewayError(429, 'monthly_limit', 'The monthly live GPU allowance is exhausted.');
       }
       await this.state.storage.put(key, cents + LIVE_LIMITS.runpodReservationCents);
@@ -433,7 +439,8 @@ export class LiveAdmission {
     ledger.lastIP[input.ip] = now;
     ledger.active = { request_id: input.request_id, until: now + LIVE_LIMITS.admissionLeaseMs };
     await this.state.storage.put('ledger', ledger);
-    return json({ admitted: true, ...(kind === 'generate' ? { config: ledger.config!.value } : {}) });
+    return json({ admitted: true, ...(input.runpod === true ? { reservedCents: LIVE_LIMITS.runpodReservationCents } : {}),
+      ...(kind === 'generate' ? { config: ledger.config!.value } : {}) });
   }
 }
 

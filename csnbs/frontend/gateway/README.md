@@ -85,7 +85,7 @@ settings and does not run an image through it.
 
 One gateway reserves **$0.25 before each admitted RunPod call**, including
 warmups, cold starts, errors and timeouts. The $5 allowance permits at most 20
-calls per UTC calendar month. Rejected inputs consume no reservation. The
+calls per UTC calendar month. Only rejections before admission are free. The
 allowance persists across restarts in the deployment's Durable Object or, for
 local development, in the ignored `.runpod-budget.local/` directory. Missing
 write access or corrupt data blocks submission. Keep one gateway per endpoint.
