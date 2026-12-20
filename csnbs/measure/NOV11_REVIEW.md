@@ -5,7 +5,29 @@ Reviewed GitHub `main` and `amay/wp3-wp5-serving` at
 `measurement-v2` at `31c92e89606908002decffdd89a41d68c76891f5` and its existing
 uncommitted work. There are 28 measurement-only and 14 main-only commits.
 [Measurement PR #4](https://github.com/KingCorsair/GPU_Profiling/pull/4) remains
-an unmerged draft. Fetching the remote did not merge it into this working tree.
+an unmerged draft at review time.
+
+## Integration branch
+
+`codex/measurement-serving-integration` combines both committed histories and
+these fixes in a separate checkout. It retains the latest main dashboard and
+adds the arrival metadata changes. Amay's serving/model files and other owners'
+files match `3f7c488`; neither existing shared branch is rewritten. Unrelated
+uncommitted files in the original checkout were left there.
+
+The current `csnbs/measure` campaign runner is the supported path for this
+measurement version. The old `scripts/wp6_load_matrix.py` still searches the old
+date/run artifact layout, and `wp6_analyze.py` removes warmup by sorting and
+slicing rather than the V2 phase field. Do not run those scripts against V2
+artifacts or treat the merge as a new validated S0/S2 experiment. Existing WP6
+evidence remains tied to its original source commit.
+
+The S0 wrapper and batched server also expose older health metadata. Current
+model campaigns correctly refuse missing source/checkpoint/GPU provenance;
+standalone collection does not make it reportable. The wrapper's hard-coded
+output-cap metadata must not be used for a changed `MAX_NEW_TOKENS` setting.
+A serving-owner handoff or a separately reviewed adapter is required before
+running a new S0/S2 comparison. No validation checks were relaxed to bypass it.
 
 ## What the server-load report refers to
 
@@ -83,8 +105,7 @@ saved experiment establishes under the current reporting policy. Do not relabel
 its observations as a new validated campaign or combine them with October 1's
 different execution identities.
 
-Next: integrate the measurement and serving branches in an isolated checkout,
-preserving both owners' work. Prepare a bounded S0/S2 protocol using completed
-warmup, identical replay, sufficient samples and repeated paired trials, then
-freeze its GPU budget and execution source before collection. The older four-hour
-driver should not be rerun unchanged.
+Next: prepare a bounded S0/S2 protocol after the health/artifact contracts above
+are reconciled, using completed warmup, identical replay, sufficient samples and
+repeated paired trials. Freeze its GPU budget and execution source before
+collection. The older four-hour driver should not be rerun unchanged.

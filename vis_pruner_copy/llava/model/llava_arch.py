@@ -139,6 +139,14 @@ class LlavaMetaForCausalLM(ABC):
 
     # [VisPruner] Generate index masks using visual cues
     def encode_images(self, images):
+        # Encode and select one image at a time. Batched, the tower's fp16 rounding and
+        # argsort's tie-breaking depend on B, so the same image keeps a different token set
+        # alone than in a batch (results/wp5_validation/wp5_seldiag_1). Per image, a request's
+        # selection never depends on what it was batched with. The LLM stays batched.
+        if images.shape[0] > 1:
+            features, masks = zip(*(self.encode_images(x.unsqueeze(0)) for x in images))
+            return torch.cat(features), torch.cat(masks)
+
         image_features, image_attentions = self.get_model().get_vision_tower()(images, output_attentions=True) # (B, N, C), (B, H, N)
         
         B, N, C = image_features.shape
@@ -269,7 +277,10 @@ class LlavaMetaForCausalLM(ABC):
                 raise ValueError(f"Unexpected mm_patch_merge_type: {self.config.mm_patch_merge_type}")
         else:
             image_features, index_masks = self.encode_images(images)
-            image_features = image_features[index_masks].unsqueeze(0)
+            # One (T, C) tensor per image. Masking the whole (B, N, C) batch at once
+            # flattens every image's kept tokens into a single row, which hands all of
+            # them to the first sequence when B > 1. Boolean indexing keeps raster order.
+            image_features = [x[m] for x, m in zip(image_features, index_masks)]
 
         # TODO: image start / end is not implemented here to support pretraining.
         if getattr(self.config, 'tune_mm_mlp_adapter', False) and getattr(self.config, 'mm_use_im_start_end', False):

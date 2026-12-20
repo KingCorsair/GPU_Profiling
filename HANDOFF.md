@@ -1,112 +1,57 @@
-# Handoff — resume point (paused 2026-09-22)
+# Handoff — resume point (2026-10-25)
 
-The full detail is in `STATUS.md`. This file covers only what's needed to pick up again. The previous handoff, about fixing the `vis_pruner_copy` submodule and download, is resolved; it's in git history before this commit.
+The full detail is in `STATUS.md`; the conclusions are in `AMAY_MONTH_ONE_RESULTS.md`. This
+file covers only what's needed to pick up again.
 
 ## Where we are
 
-**WP2 — FP16 Vision Tower, in progress.** The implementation and the performance A/B are done. Verification and correctness are open. WP3 has not started.
+**Month one is complete.** WP1–WP7 are closed. All work is on `main` and
+`amay/wp3-wp5-serving` (identical) on GitHub.
 
-## What WP2 changed
+## The result in one table (MEASURED, `wp6_matrix_2`)
 
-* Commit `caf19fe`, parent `e295fd0`. One line: `clip_encoder.py:30`, `CLIPVisionModel.from_pretrained(..., torch_dtype=torch.float16)`.
-* Why it was needed: the CLIP tower loads separately from the LLaVA checkpoint, using a float32 config. The intended FP16 cast (`builder.py:155`) is gated on `device_map != 'auto'`, so it never ran.
-* Code states: FP32 = `e295fd0`, FP16 = `caf19fe`. They differ only by that line.
-
-## Measured results (NVIDIA A40, same pod)
-
-* **`bench_dev` A/B**, 4 runs in order FP32 → FP16 → FP16 → FP32. `vision_tower` p50:
-  * vtn=576: 33.98 → 14.35 ms (**−57.8%, 2.37×**)
-  * vtn=128: 34.00 → 13.68 ms (**−59.8%, 2.49×**)
-  * Rerun spread: at most 0.21 ms.
-  * **The ≥20% gate passes.**
-* **Interleaved diagnostic `wp2_diag_1`**, vtn=128: **34.20 → 11.02 ms (−67.8%, 3.10×)**.
-* Prefill and `mm_projector` are unchanged.
-
-## What the jitter diagnostic established
-
-* **The FP16 tower is CPU/kernel-launch-bound.** Its CUDA-event time equals its CPU issue time (ratio 1.00; FP32: 3.22).
-* **The FP16 runs' per-trial wander came from host CPU slowdowns** that lasted tens of seconds. FP16's launch-bound tower exposes them; FP32's GPU-bound tower hid them.
-* **FP16 does not change downstream work.** Against neighbouring FP32 trials in the same process: `prep_other` +0.14 ms, decode −0.04 ms/token.
-* **No GPU clock effect:** the SM clock held at 1740 MHz with no throttle reasons.
-* The throttle check can't see these slowdowns.
-
-## What's reportable
-
-* **Official WP2 component result:** the bench_dev 4-run p50, −58% / −60% (2.4–2.5×).
-* **The 3.10× figure:** a diagnostic that controls for host noise. Always quote it with that label.
-* **End-to-end ≈ −2%: indicative only.** The bench_dev A/B shows −0.2%, which is inside run-to-run noise.
-* None of these are serving numbers; those come from WP6 and Rithvik's harness.
-
-## Remaining before WP2 can close
-
-1. **Profiler verification — the next task.**
-2. **Layer-1 correctness.** A script is still to be written.
-   * exact-text match on 90 dev images (≥85%);
-   * token-selection equivalence;
-   * pre-projector cosine > 0.999;
-   * determinism.
-
-   Watch-out: `image_attentions` isn't cast back to FP16's input dtype, so VisPruner now ranks tokens on FP16 attention.
-3. **Layer-2 TextVQA:** 1,000-question subsample, FP32 vs FP16 at 576, `m4c_evaluator.py`.
-4. **Layer 3:** request per-category accuracy from Sribhav (asynchronous).
-5. **Re-baseline** the vision-path numbers in `AMAY_ENGINEERING_ROADMAP.md` and `AMAY_TRACE_PLAN.md`, then close WP2 in `STATUS.md`.
-
-## Next task: profiler verification (prepared, not yet run)
-
-**Goal:** show that the FP32 `ampere_sgemm_*` vision kernels were replaced by FP16 tensor-core GEMMs (names containing `s16816gemm`, `xmma`, `f16f16_f16f32` or `tensorop_f16`), with FP32 accumulate.
-
-Also check:
-
-* softmax and LayerNorm dtypes, including that softmax is **not** `<c10::Half, c10::Half, c10::Half>`;
-* any FP16-accumulate GEMMs (`h16816`), which the script flags;
-* whether the tower's time in the trace matches the benchmark (FP32 ≈ 34 ms, FP16 ≈ 11 ms).
-
-**Script:** `scripts/profile_multimodal_prep.py`, commit `71010a5`.
-
-* It now takes `--run-id` and writes to `results/timing/wp2_profile/<run-id>_{prep_trace.json, prep_summary.txt, tower_trace.json, tower_kernels.txt}`. It refuses to overwrite.
-* It adds a **tower-only** profile. This is needed because VisPruner's selection loop runs FP16 matmuls in both states.
-* The old `results/timing/prep_trace.json` / `prep_summary.txt` (`c317688`, older pod, no thread pin) must stay unchanged.
-
-**States:**
-
-| Run | Branch | Commit | Model state |
+| Max throughput (req/s) | 576 | 128 | Pruning's gain |
 |---|---|---|---|
-| FP32 | `wp2-profile-fp32` (local) | `945abe6` = `e295fd0` + the profiler-script commit, cherry-picked | FP32 tower |
-| FP16 | `main` | contains `caf19fe` and the same profiler script | FP16 tower |
+| Old server, one request at a time (S0), fixed / natural | 0.47 / 2.56 | 0.50 / 2.91 | +6% / +14% |
+| Batched server, B ≤ 8 (S2), fixed / natural | 1.95 / 4.36 | 2.85 / 6.82 | **+46% / +57%** |
 
-The two states differ in model code only by the one `clip_encoder.py:30` line. The profiler script is identical in both.
+Pruning barely helps one request at a time (decode dominates); batched, it pulls away.
+The queue alone (S1) gave no measurable gain.
 
-If the branch is ever lost, recreate it:
+## Where things live
 
-```bash
-git checkout -b wp2-profile-fp32 e295fd0 && git cherry-pick 71010a5
-```
+| What | Where |
+|---|---|
+| Batched server and engine | `vis_pruner_copy/llava/serve/batch_server.py`, `batch_engine.py` |
+| Model fixes for B>1 | `llava_arch.py` (per-image split and selection), `builder.py` (left padding), `llava_llama.py` (thread-local timing) |
+| WP3 diagnosis | `scripts/wp3_*.py`, `results/timing/wp3_diag/wp3_diag_2/` |
+| WP5 correctness | `scripts/wp5_*.py`, `results/wp5_validation/` |
+| WP6 load matrix and plots | `scripts/wp6_*.py`, `results/timing/wp6_matrix/wp6_matrix_2/` |
+| Study guide (for Amay) | `kingcorsair/STUDY_GUIDE.md` |
+| Requests to teammates | `kingcorsair/SRIBHAV_ACCURACY_REQUESTS.md`, `kingcorsair/RITHVIK_LOADGEN_REQUESTS.md` |
 
-**Before each run:**
+## Open, not blocking
 
-* the tracked tree is clean;
-* `nvidia-smi` shows no compute apps;
-* no python, server or load-generator process is running;
-* the run ID is unused.
+1. **Rithvik:** rerun or sign off WP6 so the numbers are reportable; Poisson arrivals and
+   the other load-generator improvements; the one-line thread pin in `csnbs/server.py`.
+2. **Sribhav:** WP2 Layer-3 per-category check on his **dev split** (not the locked test
+   set; rule 11), and a scoring check of the one batched answer that differs.
+3. **Not done:** a clean-checkout rerun of every script (WP7 §5.3).
 
-**Commands.** Run FP32 first, then validate, then run FP16:
+## Next, if continuing (month two, all optional)
 
-```bash
-cd /workspace/GPU_Profiling
-git checkout wp2-profile-fp32
-python scripts/profile_multimodal_prep.py --run-id wp2_profile_fp32
-# validate, then:
-git checkout main
-python scripts/profile_multimodal_prep.py --run-id wp2_profile_fp16
-```
+1. **vLLM port.** Plan in `AMAY_ENGINEERING_ROADMAP.md`, "OPTIONAL — vLLM Port". 8–13 days.
+2. **Batch size 16 in the server.** The offline scan shows the pruning gap widening
+   (1.47× at B=8 → 1.68× at B=16).
+3. **Longer answers (R2).** `MAX_NEW_TOKENS=256` on the batched server.
+4. **Why S1 recovered nothing,** despite WP3's 5–8% overlap bound.
 
-**Expect:**
+## Gotchas from this session
 
-* FP32: `vision_tower dtype=torch.float32`, `ampere_sgemm_*`, `softmax_warp_forward<float, float, float…>`, `vectorized_layer_norm_kernel<float, float>`.
-* FP16: `torch.float16`, `ampere_fp16_s16816gemm_*` or `sm80_xmma_gemm_f16f16_f16f32_*`, `softmax_warp_forward<c10::Half, c10::Half, float…>`.
-
-## Open carry-overs (not WP2)
-
-* **WP3:** the server sets no torch thread count, so it likely hits the throttling stall. This matters more now that the FP16 tower is CPU-bound. It needs Rithvik.
-* **Git host key:** add GitHub's host key to `~/.ssh/known_hosts` in the Dockerfile's boot `CMD`, so pushes work after a pod restart.
-* **`CLAUDE.md`:** add two gotchas, the CPU-throttling stall and the missing `known_hosts` entry.
+* Long GPU runs launched from a Claude Code session die when the session ends. Launch them
+  detached: `setsid nohup python scripts/... > results/....log 2>&1 < /dev/null &`.
+* `generate()` appends a timing row per call to the tracked
+  `results/timing/llava_llama_timing.json` unless `LLAVA_TIMING_FILE` is set. The serving
+  and validation scripts now point it at `/tmp`.
+* Pushing from the pod works over HTTPS through VS Code's GitHub login. The SSH remote has no
+  key on this pod.

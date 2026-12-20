@@ -14,7 +14,7 @@ workload ordering. For example, against an already running local model server:
 ```sh
 npm --prefix csnbs/measure run dev -- \
   --endpoint http://127.0.0.1:8000/infer \
-  --dataset vis_pruner_copy/vispruner_eval_dataset/dev.json \
+  --dataset ../../vis_pruner_copy/vispruner_eval_dataset/dev.json \
   --arrival poisson --requests 270 --rps 2 --seed 90 --arrival-seed 123 \
   --timeout 600000 --output-dir /tmp/poisson-measurements
 ```

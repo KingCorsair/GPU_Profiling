@@ -5,8 +5,9 @@ The TypeScript measurement pipeline, PostgreSQL storage, reports, benchmark UI a
 ## Implemented and verified
 
 **November 11 maintenance:** reviewed GitHub `main` at `3f7c488` and Amay's
-October 25 requests. The current measurement branch has not been integrated into
-`main`; the newer WP6 study used the older harness. Added the model server's
+October 25 requests. The newer WP6 study used the older harness. The integration
+branch now combines the committed measurement and serving histories; changes
+to shared `main` remain a separate merge. Added the model server's
 four-thread default and fixed resource-monitor shutdown backlog, with CPU-only
 regression checks. After Rithvik's confirmation, added seeded Poisson arrivals
 with a fixed request count, paired replay and schedule verification. These
