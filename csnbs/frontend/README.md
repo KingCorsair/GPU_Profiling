@@ -104,7 +104,7 @@ the custom LLaVA worker. Put the endpoint ID and restricted API key in the ignor
 `npm --prefix csnbs/frontend run runpod:check` to check access without submitting
 a job. Restart `dev:live` after changing settings. With `MODEL_PROVIDER=runpod`,
 select **Start GPU** to request a paid warmup. The gateway reserves 25 cents per
-warmup or answer, up to $5 per UTC month in one deployment. Actual provider
+warmup or answer, up to $10 per UTC month in one deployment. Actual provider
 billing is separate. Visiting the page alone submits no RunPod job.
 
 Alternatively, set only `LIVE_LOCAL_UPSTREAM_URL` for a local HTTP model
