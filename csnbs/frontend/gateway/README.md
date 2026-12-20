@@ -22,10 +22,90 @@ before running Wrangler from this folder.
 
 The UI must use fresh UUIDs, a Turnstile widget with `action: 'live-demo'`, and a
 fresh token for each POST. There is no SSE emulation, automatic retry, GPU health
-polling, or heartbeat. Entering the live Playground can trigger one bounded warmup
-after verification (immediately in loopback development). Opening the overview or
+polling, or heartbeat. For RunPod, a visitor must select **Start GPU** for a warmup. The direct HTTP
+backend still warms on entry after verification or immediately on loopback. Opening the overview or
 reading gateway config alone never starts the GPU. The showcase build has no such
 warmup or gateway connection.
+
+## RunPod Serverless
+
+The live gateway uses a **queue-based** endpoint running this repository's
+[worker](../../runpod_worker.py). The worker reuses the existing batch-one
+LLaVA model and VisPruner code. The standard Pod image starts SSH and a generic
+vLLM endpoint lacks the visual-token controls this Playground needs.
+
+1. Build the worker with [Build RunPod Serverless worker](../../../.github/workflows/runpod.yml).
+   A qualifying worker change on `runpod-serverless` triggers this workflow.
+   Use the successful build's exact image tag
+   `kingcorsair/gpu_profiling_project:runpod-<40-character-build-commit>`.
+   The source SHA in answers identifies the worker build. Later frontend commits
+   can use this same image. To build locally from a clean checkout use
+   `docker buildx build --platform linux/amd64 --build-arg GIT_COMMIT="$(git rev-parse HEAD)" -f csnbs/Dockerfile.runpod -t gpu-profiling-runpod --load .`.
+2. In [RunPod Serverless](https://console.runpod.io/serverless), choose a Docker
+   image and a queue endpoint. Set **Model** to `liuhaotian/llava-v1.5-7b` for
+   [model caching](https://docs.runpod.io/serverless/endpoints/model-caching).
+   The [Dockerfile](../../Dockerfile.runpod) expects the pinned snapshot
+   `4481d270cc22fd5c4d1bb5df129622006ccd9234` and bundles the separate CLIP encoder.
+   A missing or changed revision stops startup. Check the cached revision before
+   rebuilding. Leave the start command at the image default. No API key belongs
+   in the GPU container.
+3. Choose one A40 Flex GPU, **zero active workers**, **one maximum worker**,
+   20 GB container disk, 5-second idle timeout, 120-second execution timeout
+   and no network volume. Use one GPU type so the hardware metadata matches.
+   Disable automatic credit reloads and review the funding and usage limits
+   before enabling GPU work.
+4. Create a [restricted key](https://docs.runpod.io/get-started/credentials)
+   with access only to this endpoint. For local use put these lines into
+   `csnbs/frontend/.env.local` and fill in the two blank values. Leave
+   `LIVE_LOCAL_UPSTREAM_URL` unset.
+
+```dotenv
+MODEL_PROVIDER=runpod
+RUNPOD_ENDPOINT_ID=
+RUNPOD_API_KEY=
+```
+
+From the repository root, run the following commands. The health check reads
+`/health` only. It checks authentication and reachability, not model readiness.
+
+```sh
+npm --prefix csnbs/frontend ci
+npm --prefix csnbs/frontend run runpod:check
+npm --prefix csnbs/frontend run dev:live
+```
+
+Open [the live Playground](http://127.0.0.1:5180/#/playground). Once paid usage
+is authorized, click **Start GPU**, wait for Ready and choose a still JPEG, PNG
+or WebP up to 5 MiB and 4,096 pixels per side. Run 576, then 128 with the same
+image and question. Each startup or answer can incur charges. No placeholder
+metrics are substituted for unavailable timing. Warmup reports the loaded model's
+settings and does not run an image through it.
+
+### Monthly allowance
+
+One gateway reserves **$0.25 before each admitted RunPod call**, including
+warmups, cold starts, errors and timeouts. The $5 allowance permits at most 20
+calls per UTC calendar month. Rejected inputs consume no reservation. The
+allowance persists across restarts in the deployment's Durable Object or, for
+local development, in the ignored `.runpod-budget.local/` directory. Missing
+write access or corrupt data blocks submission. Keep one gateway per endpoint.
+Separate checkouts and deployments have independent counters.
+
+This is a conservative request limit for the settings above. It cannot enforce
+a hard ceiling on the provider's invoice. [RunPod charges](https://docs.runpod.io/serverless/pricing)
+depend on startup, execution, waiting, storage and current rates. Other callers,
+deployments and direct API requests bypass this counter. Leave paid execution
+disabled if an account-wide dollar cap is required and cannot be enforced.
+
+### Job protocol
+
+The gateway submits one `POST /runsync?wait=90000` with
+`{ input: { action: "warmup" | "generate", request_id, ...validatedFields } }`.
+A pending result triggers bounded GETs to `/status/<same-job-id>`. Only
+`COMPLETED` output enters model validation. No job is resubmitted. The client
+and worker share the [live contract](../src/live-contract.ts). The gateway
+limits execution to 120 seconds and sets job TTL to 180 seconds.
+[RunPod API reference](https://docs.runpod.io/serverless/endpoints/operation-reference).
 
 ## Production configuration and account ownership
 
@@ -35,24 +115,28 @@ and a Turnstile widget configured for the final hostname. Account ownership and
 billing are outside this source code. Keep `LIVE_ENABLED=false` until verified.
 
 Set `ALLOWED_ORIGINS` to the exact HTTPS site origin (or comma-separated origins).
-Set `MODEL_UPSTREAM_URL` to the private backend base URL and
-`TURNSTILE_SITE_KEY` to the widget's public key. Configure these **Worker secrets**,
+Set `TURNSTILE_SITE_KEY` to the widget's public key. For RunPod, set
+`MODEL_PROVIDER=runpod` and `RUNPOD_ENDPOINT_ID` in Wrangler. Leave
+`MODEL_UPSTREAM_URL` unset. For Modal, use `MODEL_PROVIDER=http` and
+set `MODEL_UPSTREAM_URL` to the private backend base URL. Configure these **Worker secrets**,
 never Vite variables or committed files:
 
 - `COOKIE_SECRET`: independent random secret, at least 32 characters.
 - `IP_HASH_SECRET`: a different random secret, at least 32 characters.
 - `TURNSTILE_SECRET`: Turnstile server secret.
-- `MODAL_KEY`, `MODAL_SECRET`: Modal proxy-token credentials.
+- For RunPod, set `RUNPOD_API_KEY` using `wrangler secret put RUNPOD_API_KEY`.
+- For Modal, supply `MODAL_KEY` and `MODAL_SECRET` instead.
 
-The Worker only sends those Modal credentials server-to-server. Responses and
+The Worker sends credentials only to the selected backend. RunPod requests use the fixed https://api.runpod.ai host. Responses and
 errors never return them or upstream URLs. Redirects are refused. Native Modal
 Web Functions must enable `requires_proxy_auth=True`; protecting only this Worker
 would leave a directly callable, billable endpoint. The checked-in configuration
 disables the workers.dev hostname and needs an explicitly selected production
 route/custom domain. Static assets come only from the filtered live share build.
 
-`LOCAL_DEVELOPMENT=true` skips Turnstile/proxy authentication only when the incoming
-URL, configured upstream, and every allowed origin are loopback addresses. A
+`LOCAL_DEVELOPMENT=true` skips Turnstile/proxy authentication only for incoming
+loopback URLs with loopback origins. Direct HTTP upstreams must also be loopback.
+The RunPod adapter always requires its own API key, even in development. A
 public URL with that flag fails closed. The local adapter must bind only loopback
 and discard/ignore spoofed forwarded IP headers. It must never be exposed through
 a public tunnel. Production requires HTTPS, authentication secrets, and Cloudflare's
@@ -93,7 +177,7 @@ must be present. A fake/not-ready backend cannot admit generation.
 
 ## Backend obligations and timeout limits
 
-Amay's backend must implement authenticated `POST /warmup` and `POST /generate`.
+A direct HTTP backend must implement authenticated `POST /warmup` and `POST /generate`.
 `/warmup` must return the model config when ready; `/generate` must return the exact
 request ID plus actual execution metadata. Config must report real token options,
 fixed ratio, hardware, model, method, git revision, and `server_mode`. The gateway
@@ -101,10 +185,9 @@ does not modify serving or measurement code and does not fabricate timing result
 
 Backend configuration must enforce one container/one concurrent execution, bounded
 image dimensions and safe decoding, output-token limits, **a hard execution deadline
-of at most 180 seconds**, and scale-to-zero after the agreed **120 seconds idle**.
+of at most 180 seconds**, and scale-to-zero after at most **120 seconds idle**. Use 5 seconds for RunPod.
 The Worker times out upstream I/O after 120 seconds. A timeout or broken response
-holds the admission lease for 240 seconds from admission. A fully read backend
-response acknowledges completion and releases admission sooner. A disconnected
+holds the admission lease for 240 seconds from admission. A completed direct HTTP response or a terminal RunPod job releases admission sooner. A disconnected
 browser or aborted HTTP request does **not** prove that GPU work stopped. Only the
 backend's deadline/serialization and the hosting owner's spend cap can bound that
 work; the lease alone is not sufficient. The gateway never automatically retries.

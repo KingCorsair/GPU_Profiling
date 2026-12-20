@@ -18,7 +18,8 @@
     "LIVE_ENABLED": "false",
     "LOCAL_DEVELOPMENT": "false",
     "ALLOWED_ORIGINS": "https://demo.example.com",
-    "MODEL_UPSTREAM_URL": "https://replace-with-authenticated-endpoint.modal.run",
+    "MODEL_PROVIDER": "runpod",
+    "RUNPOD_ENDPOINT_ID": "",
     "TURNSTILE_SITE_KEY": ""
   },
   "observability": { "enabled": false }

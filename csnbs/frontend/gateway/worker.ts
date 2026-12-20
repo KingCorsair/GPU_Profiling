@@ -18,6 +18,9 @@ export interface GatewayEnv {
   LIVE_ENABLED?: string;
   LOCAL_DEVELOPMENT?: string;
   ALLOWED_ORIGINS?: string;
+  MODEL_PROVIDER?: string;
+  RUNPOD_ENDPOINT_ID?: string;
+  RUNPOD_API_KEY?: string;
   MODEL_UPSTREAM_URL?: string;
   COOKIE_SECRET?: string;
   IP_HASH_SECRET?: string;
@@ -36,6 +39,10 @@ export const LIVE_LIMITS = {
   admissionLeaseMs: 240_000,
   modelConfigLifetimeMs: 10 * 60_000,
   idempotencyLifetimeMs: 48 * 60 * 60_000,
+  // Conservative per-call allowance for one A40 flex worker. This is an
+  // admission limit, not an observation of the provider's actual invoice.
+  runpodMonthlyCents: 500,
+  runpodReservationCents: 25,
   generate: { browser: 5, ip: 10, global: 100 },
   warmup: { browser: 3, ip: 6, global: 50 },
   browserBurstMs: 3_000,
@@ -65,14 +72,17 @@ function errorResponse(error: unknown): Response {
 function isRecord(value: unknown): value is Record<string, unknown> { return !!value && typeof value === 'object' && !Array.isArray(value); }
 function loopback(host: string): boolean { return ['localhost', '127.0.0.1', '[::1]'].includes(host); }
 function parseURL(value: string | undefined): URL | null { try { return value ? new URL(value) : null; } catch { return null; } }
-function configured(request: Request, env: GatewayEnv): { local: boolean; upstream: URL; origins: Set<string> } {
-  const upstream = parseURL(env.MODEL_UPSTREAM_URL);
+function configured(request: Request, env: GatewayEnv) {
+  const provider = env.MODEL_PROVIDER || 'http';
+  const runpod = provider === 'runpod';
+  // Never use an operator- or browser-supplied host with a RunPod bearer token.
+  const upstream = runpod ? runpodEndpoint(env) : parseURL(env.MODEL_UPSTREAM_URL);
   const requestURL = new URL(request.url);
-  if (!upstream || upstream.username || upstream.password || upstream.search || upstream.hash || !['http:', 'https:'].includes(upstream.protocol)) {
+  if ((!runpod && provider !== 'http') || !upstream || upstream.username || upstream.password || upstream.search || upstream.hash || !['http:', 'https:'].includes(upstream.protocol)) {
     throw new GatewayError(503, 'gateway_unavailable', 'The live demo has not been configured.');
   }
   const requestedLocal = env.LOCAL_DEVELOPMENT === 'true';
-  const local = requestedLocal && loopback(requestURL.hostname) && loopback(upstream.hostname);
+  const local = requestedLocal && loopback(requestURL.hostname) && (runpod || loopback(upstream.hostname));
   const origins = new Set((env.ALLOWED_ORIGINS || '').split(',').map(value => value.trim()).filter(Boolean));
   const validOrigins = [...origins].every(origin => {
     const url = parseURL(origin);
@@ -80,10 +90,16 @@ function configured(request: Request, env: GatewayEnv): { local: boolean; upstre
   });
   if ((requestedLocal && !local) || (!local && (requestURL.protocol !== 'https:' || upstream.protocol !== 'https:' || loopback(upstream.hostname))) ||
       !origins.size || !validOrigins || !env.LIVE_LIMITER || (env.COOKIE_SECRET?.length || 0) < 32 || (env.IP_HASH_SECRET?.length || 0) < 32 ||
-      (!local && (!env.TURNSTILE_SITE_KEY || !env.TURNSTILE_SECRET || !env.MODAL_KEY || !env.MODAL_SECRET))) {
+      (!local && (!env.TURNSTILE_SITE_KEY || !env.TURNSTILE_SECRET || (!runpod && (!env.MODAL_KEY || !env.MODAL_SECRET))))) {
     throw new GatewayError(503, 'gateway_unavailable', 'The live demo has not been configured.');
   }
-  return { local, upstream, origins };
+  return { local, upstream, origins, runpod };
+}
+
+export function runpodEndpoint(env: Pick<GatewayEnv, 'RUNPOD_ENDPOINT_ID' | 'RUNPOD_API_KEY' | 'MODEL_UPSTREAM_URL'>): URL | null {
+  if (env.MODEL_UPSTREAM_URL || !env.RUNPOD_ENDPOINT_ID || !/^[a-zA-Z0-9_-]{1,80}$/.test(env.RUNPOD_ENDPOINT_ID) ||
+      !env.RUNPOD_API_KEY || !/^[!-~]{1,512}$/.test(env.RUNPOD_API_KEY)) return null;
+  return new URL(`https://api.runpod.ai/v2/${env.RUNPOD_ENDPOINT_ID}`);
 }
 function toBase64URL(bytes: Uint8Array): string { return btoa(String.fromCharCode(...bytes)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, ''); }
 function fromBase64URL(value: string): Uint8Array<ArrayBuffer> {
@@ -207,6 +223,45 @@ async function limiter(env: GatewayEnv, operation: string, body: unknown): Promi
   }));
 }
 
+// Return only after a terminal response or a definitive submission rejection.
+// A lost response, malformed job or timeout must leave the admission lease in place.
+async function runpodJob(fetcher: typeof fetch, endpoint: URL, key: string, action: Kind,
+    payload: LiveGenerateInput | { request_id: string }, signal: AbortSignal) {
+  const headers = { authorization: `Bearer ${key}`, 'content-type': 'application/json' };
+  const options = { headers, redirect: 'error', signal } as const;
+  const limit = action === 'warmup' ? 16_384 : 65_536;
+  const response = await fetcher(`${endpoint}/runsync?wait=90000`, {
+    ...options, method: 'POST',
+    body: JSON.stringify({ input: { action, ...payload }, policy: { executionTimeout: 120_000, ttl: 180_000 } }),
+  });
+  if (!response.ok) {
+    await response.body?.cancel();
+    if ([400, 401, 403, 404, 413, 422, 429].includes(response.status)) return { status: response.status, result: null };
+    throw new Error('Unknown submission state');
+  }
+  let job = await readJSON(response, limit);
+  if (!isRecord(job) || typeof job.id !== 'string' || !/^[A-Za-z0-9_-]{1,160}$/.test(job.id)) throw new Error('Missing job ID');
+  const id = job.id;
+  // Synchronous submission can return a queued job during a cold start.
+  // Check only that ID under the original deadline. Never POST a second job.
+  for (let attempt = 0; isRecord(job) && job.id === id; attempt++) {
+    if (job.status === 'COMPLETED') {
+      if (isRecord(job.output) && job.output.error === 'invalid_request') return { status: 400, result: null };
+      const failed = job.error != null || (isRecord(job.output) && job.output.error != null);
+      return { status: failed ? 502 : 200, result: job.output };
+    }
+    if (job.status === 'FAILED' && job.error === 'invalid_request') return { status: 400, result: null };
+    if (job.status === 'FAILED' || job.status === 'CANCELLED' || job.status === 'TIMED_OUT') return { status: 502, result: null };
+    if (job.status !== 'IN_QUEUE' && job.status !== 'IN_PROGRESS') break;
+    if (attempt > 0) await new Promise(resolve => setTimeout(resolve, Math.min(4_000, attempt * 1_000)));
+    signal.throwIfAborted();
+    const status = await fetcher(`${endpoint}/status/${id}`, { ...options, method: 'GET' });
+    if (!status.ok) throw new Error('Unknown job status');
+    job = await readJSON(status, limit);
+  }
+  throw new Error('Unrecognized job response');
+}
+
 /** Production Worker and the loopback adapter both call this exact handler. */
 export async function handleLiveRequest(request: Request, env: GatewayEnv, dependencies: GatewayDependencies = {}): Promise<Response> {
   try {
@@ -224,6 +279,7 @@ export async function handleLiveRequest(request: Request, env: GatewayEnv, depen
     const runtime = configured(request, env);
     if (path.endsWith('/config')) {
       const config: LiveGatewayConfig = { enabled: true, turnstile_site_key: runtime.local ? null : env.TURNSTILE_SITE_KEY!, local_development: runtime.local,
+        ...(runtime.runpod ? { provider: 'runpod' } : {}),
         max_image_bytes: LIVE_LIMITS.imageBytes, max_question_chars: LIVE_LIMITS.questionChars, max_output_tokens: LIVE_LIMITS.outputTokens };
       return json(config, 200, await browserID(request, env.COOKIE_SECRET!) ? {} : { 'set-cookie': await newCookie(env.COOKIE_SECRET!, runtime.local) });
     }
@@ -241,23 +297,33 @@ export async function handleLiveRequest(request: Request, env: GatewayEnv, depen
     requestID(raw.request_id);
     const kind = path.endsWith('/warmup') ? 'warmup' : 'generate';
     const input = kind === 'generate' ? generateInput(raw) : null;
+    if (runtime.runpod && input?.question.includes('<image>')) throw new GatewayError(400, 'invalid_request', 'Remove the image marker from the question.');
     const fetcher = dependencies.fetch || fetch;
     if (!runtime.local) await verifyTurnstile(raw.turnstile_token, origin, env, fetcher);
-    const admission = await limiter(env, 'admit', { kind, request_id: raw.request_id, browser, ip: ipHash,
+    const admission = await limiter(env, 'admit', { kind, request_id: raw.request_id, browser, ip: ipHash, runpod: runtime.runpod,
       ...(input ? { settings: { visual_token_num: input.visual_token_num, important_ratio: input.important_ratio, max_output_tokens: input.max_output_tokens } } : {}) });
     if (!admission.ok) return admission;
     const admitted = await admission.json() as { config?: LiveModelConfig };
     let upstreamCompleted = false;
     let resultConfig: LiveModelConfig | undefined;
     try {
-      const upstreamURL = new URL(`${runtime.upstream.pathname.replace(/\/$/, '')}/${kind}`, runtime.upstream.origin);
-      const response = await fetcher(upstreamURL, { method: 'POST', headers: { 'content-type': 'application/json',
-        ...(runtime.local ? {} : { 'Modal-Key': env.MODAL_KEY!, 'Modal-Secret': env.MODAL_SECRET! }) },
-        body: JSON.stringify(input || { request_id: raw.request_id }), redirect: 'error', signal: AbortSignal.timeout(LIVE_LIMITS.upstreamTimeoutMs) });
-      // A completed HTTP response (including an error) is the backend's completion acknowledgement.
-      const result = await readJSON(response, kind === 'warmup' ? 16_384 : 65_536);
+      const payload = input ?? { request_id: raw.request_id };
+      const signal = AbortSignal.timeout(LIVE_LIMITS.upstreamTimeoutMs);
+      let result: unknown;
+      let status: number;
+      if (runtime.runpod) {
+        ({ status, result } = await runpodJob(fetcher, runtime.upstream, env.RUNPOD_API_KEY!, kind, payload, signal));
+      } else {
+        const upstreamURL = new URL(`${runtime.upstream.pathname.replace(/\/$/, '')}/${kind}`, runtime.upstream.origin);
+        const response = await fetcher(upstreamURL, { method: 'POST', headers: { 'content-type': 'application/json',
+          ...(runtime.local ? {} : { 'Modal-Key': env.MODAL_KEY!, 'Modal-Secret': env.MODAL_SECRET! }) },
+          body: JSON.stringify(payload), redirect: 'error', signal });
+        result = await readJSON(response, kind === 'warmup' ? 16_384 : 65_536);
+        status = response.status;
+      }
       upstreamCompleted = true;
-      if (!response.ok) throw new GatewayError(response.status === 429 || response.status === 503 ? 503 : 502, 'model_unavailable', 'The model service is busy or unavailable. Please try again later.', 30);
+      if (runtime.runpod && status === 400) throw new GatewayError(400, 'invalid_request', 'Check the image and question.');
+      if (status < 200 || status >= 300) throw new GatewayError(status === 429 || status === 503 ? 503 : 502, 'model_unavailable', 'The model service is busy or unavailable. Please try again later.', 30);
       if (kind === 'warmup') {
         resultConfig = modelConfig(result);
         return json(resultConfig);
@@ -347,7 +413,18 @@ export class LiveAdmission {
         throw new GatewayError(400, 'unsupported_setting', 'Choose one of the settings supplied by the model service.');
       }
     }
-    // Write the tombstone first: an interrupted storage write can refuse a retry, never duplicate GPU work.
+    if (input.runpod === true) {
+      // Use a separate key so neither midnight nor a replaced browser cookie
+      // clears the allowance. Reserve before submitting, even for failed jobs.
+      const key = 'runpod-month-' + day.slice(0, 7);
+      const stored = await this.state.storage.get<number>(key);
+      const cents = stored === undefined ? 0 : stored;
+      if (!Number.isSafeInteger(cents) || cents < 0 || cents + LIVE_LIMITS.runpodReservationCents > LIVE_LIMITS.runpodMonthlyCents) {
+        throw new GatewayError(429, 'monthly_limit', 'The monthly live GPU allowance is exhausted.');
+      }
+      await this.state.storage.put(key, cents + LIVE_LIMITS.runpodReservationCents);
+    }
+    // An interrupted storage write can refuse a retry, never duplicate GPU work.
     await this.state.storage.put(`request:${input.request_id}`, now + LIVE_LIMITS.idempotencyLifetimeMs);
     counters.global += 1;
     counters.browsers[input.browser] = (counters.browsers[input.browser] || 0) + 1;
