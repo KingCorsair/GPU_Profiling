@@ -101,6 +101,7 @@ export default function LivePlayground() {
     }).catch((failure) => {
       if (!mounted.current) return;
       setError(message(failure));
+      if (failure instanceof LiveDemoError && failure.code === 'monthly_limit') setAvailabilityError(failure.code);
       setRetryWait(Math.max(30, failure instanceof LiveDemoError ? failure.retryAfterSeconds ?? 0 : 0));
     }).finally(() => { if (mounted.current) setOperation(null); });
   }, [gateway, verification]);
@@ -116,12 +117,14 @@ export default function LivePlayground() {
   const inputCap = Math.min(gateway?.max_output_tokens ?? 128, model?.max_output_tokens ?? 128);
   const pruningUnavailable = model !== null && !model.visual_token_options.some((value) => value < 576);
   const status = operation === 'connecting' ? 'Connecting' : operation === 'warming' ? 'Starting' : operation === 'generating' ? 'Running'
+    : availabilityError === 'monthly_limit' ? 'Monthly limit reached'
     : availabilityError === 'quota_exceeded' ? 'Usage limit reached' : availabilityError === 'busy' ? 'Busy'
       : availabilityError ? 'Connection needed' : !gateway?.enabled ? 'Offline' : model?.state === 'READY' ? 'Ready' : model?.state === 'BUSY' ? 'Busy' : model?.state === 'STARTING' ? 'Starting'
       : !gateway.local_development && !verification && !attemptedWarmup.current ? 'Verify to start' : awaitingStart ? 'On standby' : 'Offline';
   const statusDetail = operation === 'connecting' ? 'Checking whether the live demo is available.'
     : operation === 'warming' ? 'Starting the model. A cold start can take a few minutes. You can prepare an image and question while it loads.'
     : operation === 'generating' ? 'The model is generating an answer. The full response will appear when it finishes.'
+    : availabilityError === 'monthly_limit' ? 'The GPU allowance resets on the first day of next month at 00:00 UTC.'
     : availabilityError === 'quota_exceeded' ? 'The demo has reached its allowance. The measured study remains available.'
     : availabilityError === 'busy' ? 'The model is helping another visitor. Try connecting again shortly.'
     : gateway?.enabled === false ? 'Live inference is switched off. The project and measured study are still available.'
@@ -132,7 +135,8 @@ export default function LivePlayground() {
     : model?.state === 'STARTING' ? 'The model has not finished loading. Try connecting again shortly.'
     : gateway && !attemptedWarmup.current ? 'Complete visitor verification to start the model once. Your image is sent only when you run a request.'
     : 'A running model needs to be connected. You can explore the measured study in the meantime.';
-  const runHint = !ready ? 'Connect to a ready model to run your image.' : !image.base64 ? 'Upload a JPG, PNG, or WebP image. The illustration is a preview only.'
+  const runHint = availabilityError === 'monthly_limit' ? 'The monthly GPU allowance is exhausted.'
+    : !ready ? 'Connect to a ready model to run your image.' : !image.base64 ? 'Upload a JPG, PNG, or WebP image. The illustration is a preview only.'
     : !question.trim() ? 'Enter a question about your image.' : retryWait ? 'Please wait before sending another request.'
     : !verified ? 'Complete the visitor verification to continue.'
     : `${tokens === 576 ? 'Baseline' : 'Pruned'} request · ${tokens} visual tokens · up to ${inputCap} output tokens.`;
@@ -190,7 +194,7 @@ export default function LivePlayground() {
     } catch (failure) {
       if (abort.signal.aborted || !mounted.current) return;
       setError(message(failure));
-      if (failure instanceof LiveDemoError && ['quota_exceeded', 'disabled', 'busy', 'upstream_unavailable', 'gateway_unavailable', 'session_required', 'starting'].includes(failure.code)) setAvailabilityError(failure.code);
+      if (failure instanceof LiveDemoError && ['monthly_limit', 'quota_exceeded', 'disabled', 'busy', 'upstream_unavailable', 'gateway_unavailable', 'session_required', 'starting'].includes(failure.code)) setAvailabilityError(failure.code);
       if (failure instanceof LiveDemoError && failure.retryAfterSeconds) setRetryWait(failure.retryAfterSeconds);
     } finally {
       if (controller.current === abort) { controller.current = null; running.current = false; if (mounted.current) setOperation(null); }
