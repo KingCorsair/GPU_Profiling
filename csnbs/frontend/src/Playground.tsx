@@ -78,7 +78,6 @@ export default function Playground() {
   const canRun = mode === 'live' && isReady && !!image.base64 && question.trim().length > 0 && !busy;
   const runHint = checking ? 'Checking for an available model…'
     : !isReady ? 'Choose an available model above to continue. You can check again after a service comes online.'
-    : !image.base64 ? 'Upload your image to continue. The sample illustration is for preview only.'
     : !question.trim() ? 'Enter a question about your image to continue.'
     : `Ready to send your image and question to ${targetNames[target]}.`;
 
@@ -193,7 +192,7 @@ export default function Playground() {
         })}
       </div>
       <div aria-live="polite">
-        {checking ? <p className="play-connection-note">Looking for connected models…</p> : checked && availableModels === 0 ? <div className="play-connection-empty"><h3>No live model is available yet.</h3><p>A running model service needs to be connected to this Playground. Once it’s online, choose “Check again.” You can explore image tokens in the meantime.</p><button className="play-secondary-button" type="button" disabled={busy} onClick={() => changeMode('local')}>Explore image tokens <ArrowRight size={14} aria-hidden="true" /></button></div> : isReady && <p className="play-connection-note">{targetNames[target]} selected · {activeHealth!.visualTokens} image tokens. Next, upload an image and ask a question.</p>}
+        {checking ? <p className="play-connection-note">Looking for connected models…</p> : checked && availableModels === 0 ? <div className="play-connection-empty"><h3>No live model is available yet.</h3><p>A running model service needs to be connected to this Playground. Once it’s online, choose “Check again.” You can explore image tokens in the meantime.</p><button className="play-secondary-button" type="button" disabled={busy} onClick={() => changeMode('local')}>Explore image tokens <ArrowRight size={14} aria-hidden="true" /></button></div> : isReady && <p className="play-connection-note">{targetNames[target]} selected · {activeHealth!.visualTokens} image tokens. Ask about the sample or upload your own image.</p>}
       </div>
       {connections[target]?.error && <details className="play-connection-details"><summary>Connection details</summary><p>{connections[target]?.error}</p></details>}
       {activeHealth?.mode === 'fake' && <p className="play-connection-note">This service generates synthetic test responses. Live questions are disabled until a real model is loaded.</p>}
@@ -227,7 +226,7 @@ export default function Playground() {
             {notice && <p>{notice}</p>}
             {running && <p>The full answer will appear when the model finishes. There is no token streaming.</p>}
           </div>
-          {mode === 'live' && <p className="play-upload-notice">{image.base64 ? 'Running sends the uploaded image and question to the selected model service.' : 'Upload a JPG, PNG, or WebP to run a real question. The built-in illustration is for local exploration.'} Responses stay in this tab’s session.</p>}
+          {mode === 'live' && <p className="play-upload-notice">Running sends the selected image and your question to the model service. Responses stay in this tab’s session.</p>}
         </form>
 
         {mode === 'local' ? <div className="play-empty-answer">

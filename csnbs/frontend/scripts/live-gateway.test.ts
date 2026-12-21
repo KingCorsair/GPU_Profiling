@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { createServer } from 'vite';
 import { handleLiveRequest, LiveAdmission, LIVE_LIMITS, type DurableStorage, type GatewayEnv } from '../gateway/worker';
 import type { LiveAnswer, LiveGenerateInput, LiveModelConfig } from '../src/live-contract';
+import { imagePayload, parseLiveAnswer } from '../src/live-validation';
 
 class MemoryStorage implements DurableStorage {
   entries = new Map<string, unknown>();
@@ -358,6 +360,35 @@ test('RunPod warms once, follows pending job ID and unwraps validated generation
     assert.equal(init?.redirect, 'error');
   }
   assert.doesNotMatch(JSON.stringify([...f.storage.entries]), /secret-runpod|iVBORw|job-1|single-use-token/);
+});
+
+test('the bundled sample passes the RunPod gateway for baseline and pruned runs without an upload', async (t) => {
+  // Load the real Vite asset so an SVG or a plain file URL cannot silently disable Run.
+  const vite = await createServer({ configFile: false, envFile: false, server: { middlewareMode: true, hmr: false, watch: null },
+    optimizeDeps: { noDiscovery: true } });
+  t.after(() => vite.close());
+  const { sampleImage } = await vite.ssrLoadModule('/src/TokenImageDemo.tsx');
+  const payload = imagePayload(sampleImage.src, LIVE_LIMITS.imageBytes);
+  assert.equal(payload.image_mime, 'image/png');
+  assert.equal(payload.image_b64, sampleImage.base64);
+  assert.ok(sampleImage.longestSide <= 4096);
+
+  const f = runpodFixture();
+  const cookie = await f.cookie();
+  const timings = { ttft_ms: 12.25, total_ms: 17.75 };
+  f.replaceFetch(async (_, init) => {
+    const { input } = JSON.parse(String(init?.body));
+    return Response.json({ id: 'sample-job', status: 'COMPLETED', delayTime: 3000, executionTime: 95,
+      output: input.action === 'warmup' ? model : { ...answer(input), ...timings } });
+  });
+  assert.equal((await f.send('warmup', { request_id: crypto.randomUUID() }, cookie)).status, 200);
+  for (const visual_token_num of [576, 128]) {
+    f.advance();
+    const input = { ...newInput(), ...payload, visual_token_num };
+    const result = await (await f.send('generate', input, cookie)).json();
+    assert.deepEqual(parseLiveAnswer(result, input, model), { ...answer(input), ...timings });
+    assert.equal(JSON.parse(String(f.calls.at(-1)?.init?.body)).input.image_b64, sampleImage.base64);
+  }
 });
 
 test('RunPod never resubmits or releases the lease on ambiguous submission, job ID or polling failures', async () => {

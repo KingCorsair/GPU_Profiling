@@ -75,11 +75,27 @@ npm --prefix csnbs/frontend run dev:live
 ```
 
 Open [the live Playground](http://127.0.0.1:5180/#/playground). Once paid usage
-is authorized, click **Start GPU**, wait for Ready and choose a still JPEG, PNG
-or WebP up to 5 MiB and 4,096 pixels per side. Run 576, then 128 with the same
-image and question. Each startup or answer can incur charges. No placeholder
-metrics are substituted for unavailable timing. Warmup reports the loaded model's
-settings and does not run an image through it.
+is authorized, click **Start GPU** and wait for Ready. Use the sample or upload
+a still JPEG, PNG or WebP up to 5 MiB and 4,096 pixels per side. Run 576, then
+128 with the same image and question. Each startup or answer can incur charges.
+Warmup reports the loaded model's settings without running an image through it.
+
+### Worker timing
+
+Both measurements start when the worker enters the generation handler, before
+image validation and preprocessing. They exclude queueing, worker startup and
+network delays.
+
+- **Server total time** (`total_ms`) includes generation, answer decoding and token accounting.
+- **Time to first token** (`ttft_ms`) ends when the first generated token reaches
+  the CPU, including an end-of-sequence token if it comes first. The timer skips
+  the initial prompt. Without a generated token callback this field stays null.
+
+The worker uses a Transformers streamer internally, which adds a CPU transfer
+per token. The browser still receives the complete answer in one response.
+The HTTP benchmark runs without this streamer. To enable timings on an existing
+endpoint, update its image to the new successful build's exact tag. Older images
+return null timings, displayed as **Not reported**.
 
 ### Monthly allowance
 

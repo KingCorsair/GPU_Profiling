@@ -6,7 +6,7 @@ import unittest
 from io import BytesIO
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 from uuid import uuid4
 
 from PIL import Image
@@ -56,9 +56,12 @@ class RunPodWorkerTests(unittest.IsolatedAsyncioTestCase):
         self.handle = build_handler(self.server, COMMIT)
         self.calls = []
 
-    async def infer(self, image, question, observations):
+    async def infer(self, image, question, observations, *, streamer):
         visual = self.server.model.visual_token_num
         self.calls.append((visual, self.server.MAX_NEW_TOKENS, question, image))
+        streamer.put(SimpleNamespace(shape=(1, 1)))
+        streamer.put(SimpleNamespace(shape=(1,)))
+        streamer.end()
         observations.update(
             visual_tokens=visual,
             multimodal_prompt_tokens=visual + 30,
@@ -87,12 +90,45 @@ class RunPodWorkerTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(result["visual_token_num"], visual)
             self.assertEqual(result["n_input_tokens"], visual + 30)
             self.assertEqual(result["n_output_tokens"], 1)
-            self.assertIsNone(result["ttft_ms"])
-            self.assertIsNone(result["total_ms"])
+            self.assertGreaterEqual(result["ttft_ms"], 0)
+            self.assertLessEqual(result["ttft_ms"], result["total_ms"])
             self.assertEqual(
                 self.calls[-1], (visual, cap, "What is here?", base64.b64decode(job["input"]["image_b64"]))
             )
             self.assertEqual((self.server.model.visual_token_num, self.server.MAX_NEW_TOKENS), (576, 64))
+
+    @patch("csnbs.runpod_worker.perf_counter_ns")
+    async def test_first_generated_token_and_completed_answer_use_worker_entry(self, clock):
+        clock.return_value = 1_000_000_000
+
+        async def generate(image, question, observations, *, streamer):
+            clock.return_value += 5_000_000
+            streamer.put(SimpleNamespace(shape=(1, 1)))  # Synthetic BOS
+            clock.return_value += 7_250_000
+            streamer.put(SimpleNamespace(shape=(1,)))
+            clock.return_value += 4_000_000
+            streamer.put(SimpleNamespace(shape=(1,)))  # Last token
+            streamer.end()
+            clock.return_value += 1_500_000  # Decode and token accounting
+            observations.update(visual_tokens=128, generated_token_steps=2)
+            return "A"
+
+        self.server._infer_model.side_effect = generate
+        result = await self.handle(generation())
+        self.assertEqual(result["ttft_ms"], 12.25)
+        self.assertEqual(result["total_ms"], 17.75)
+
+        async def prompt_only(image, question, observations, *, streamer):
+            streamer.put(SimpleNamespace(shape=(1, 5)))
+            streamer.end()
+            clock.return_value += 3_000_000
+            observations.update(visual_tokens=128, generated_token_steps=0)
+            return ""
+
+        self.server._infer_model.side_effect = prompt_only
+        result = await self.handle(generation())
+        self.assertIsNone(result["ttft_ms"])
+        self.assertEqual(result["total_ms"], 3)
 
     async def test_accepts_other_documented_image_types(self):
         for fmt in ("JPEG", "WEBP"):
@@ -130,7 +166,7 @@ class RunPodWorkerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await self.handle(generation()), {"error": "model_unavailable"})
         self.assertEqual((self.server.model.visual_token_num, self.server.MAX_NEW_TOKENS), (576, 64))
 
-        async def wrong_count(image, question, observations):
+        async def wrong_count(image, question, observations, *, streamer):
             observations["visual_tokens"] = 576
             return "Wrong budget"
 
@@ -143,10 +179,10 @@ class RunPodWorkerTests(unittest.IsolatedAsyncioTestCase):
         entered = asyncio.Event()
         release = asyncio.Event()
 
-        async def paused(*args):
+        async def paused(*args, **kwargs):
             entered.set()
             await release.wait()
-            return await self.infer(*args)
+            return await self.infer(*args, **kwargs)
 
         self.server._infer_model.side_effect = paused
         first = asyncio.create_task(self.handle(generation()))

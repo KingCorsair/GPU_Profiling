@@ -205,7 +205,7 @@ def _token_observations(prompt_ids, output_ids, visual_count, image_token_index)
     return observed
 
 
-async def _infer_model(image: bytes, question: str, observations: dict | None = None) -> str:
+async def _infer_model(image: bytes, question: str, observations: dict | None = None, *, streamer=None) -> str:
     from io import BytesIO
 
     import torch
@@ -268,6 +268,7 @@ async def _infer_model(image: bytes, question: str, observations: dict | None = 
             do_sample=False,
             max_new_tokens=MAX_NEW_TOKENS,
             use_cache=True,
+            **({"streamer": streamer} if streamer is not None else {}),
         )
 
     if observations is not None:

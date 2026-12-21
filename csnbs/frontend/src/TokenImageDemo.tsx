@@ -1,28 +1,17 @@
 import { createContext, useContext, useEffect, useId, useRef, useState } from 'react';
 import type { Dispatch, ReactNode, SetStateAction } from 'react';
 import { ArrowRight, ImagePlus, RotateCcw } from 'lucide-react';
+import sampleSrc from './oranges-by-the-window.png?inline';
 import './token-demo.css';
 
-export type DemoImage = { src: string; name: string; base64?: string; longestSide?: number };
+export type DemoImage = { src: string; name: string; base64: string; longestSide: number };
 
-// An original illustration, not an evaluation image or model-derived saliency map.
-const sampleSvg = `<svg xmlns="http://www.w3.org/2000/svg" width="576" height="576" viewBox="0 0 576 576">
-<rect width="576" height="576" fill="#c7d6cf"/><rect x="42" y="38" width="492" height="337" rx="3" fill="#eef0e4"/>
-<path d="M58 54h225v304H58zm241 0h219v304H299z" fill="#98b9b4"/>
-<path d="M58 248q76-151 153-52t72 8v154H58zm241-53q102-61 219 40v123H299z" fill="#79958b"/>
-<path d="M58 303q117-71 225-1v56H58zm241-23q125-87 219-30v108H299z" fill="#4f796e"/>
-<circle cx="430" cy="118" r="37" fill="#f5e1a9"/><rect y="375" width="576" height="201" fill="#c29b77"/>
-<path d="M0 416h576M0 483h576M0 548h576" stroke="#b18a68" stroke-width="2"/>
-<ellipse cx="297" cy="471" rx="177" ry="31" fill="#a57e5e"/>
-<path d="M126 395h332q-20 110-165 107-141 0-167-107" fill="#305567"/>
-<ellipse cx="292" cy="397" rx="166" ry="37" fill="#477589"/>
-<ellipse cx="292" cy="397" rx="145" ry="27" fill="#233f50"/>
-<circle cx="220" cy="357" r="53" fill="#d88243"/><circle cx="320" cy="340" r="57" fill="#e7a253"/><circle cx="369" cy="389" r="48" fill="#c8703b"/>
-<path d="M210 307q-20-46-58-33 15 45 62 43M324 284q34-42 65-23-19 40-65 36" fill="#3d6652"/>
-<path d="m222 315-8-20m105-10 7-18m42 78 4-14" stroke="#614f37" stroke-width="5" stroke-linecap="round"/>
-<path d="M191 349q4-21 22-27m81 9q3-22 23-33m34 85q4-15 15-20" fill="none" stroke="#f8c985" stroke-width="7" stroke-linecap="round" opacity=".6"/>
-</svg>`;
-const sampleImage: DemoImage = { src: `data:image/svg+xml;charset=utf-8,${encodeURIComponent(sampleSvg)}`, name: 'Oranges by the window · sample illustration' };
+function demoImage(src: string, name: string, longestSide: number): DemoImage {
+  return { src, name, longestSide, base64: src.slice(src.indexOf(',') + 1) };
+}
+
+// The preview and both inference modes use the same original, unmasked PNG.
+export const sampleImage = demoImage(sampleSrc, 'Oranges by the window · sample illustration', 576);
 
 const ImageContext = createContext<[DemoImage, Dispatch<SetStateAction<DemoImage>>] | null>(null);
 export function DemoImageProvider({ children }: { children: ReactNode }) {
@@ -69,8 +58,7 @@ export function ImagePicker({ image, onChange, disabled = false, onLoadingChange
       const src = await new Promise<string>((resolve, reject) => { const reader = new FileReader(); reader.onload = () => resolve(String(reader.result)); reader.onerror = () => reject(new Error('Could not read this image.')); reader.readAsDataURL(file); });
       const decoded = new Image(); decoded.src = src; await decoded.decode();
       if (decoded.naturalWidth * decoded.naturalHeight > 40_000_000) throw new Error('Choose an image under 40 megapixels.');
-      if (request === sequence.current) onChange({ src, name: file.name, base64: src.slice(src.indexOf(',') + 1),
-        longestSide: Math.max(decoded.naturalWidth, decoded.naturalHeight) });
+      if (request === sequence.current) onChange(demoImage(src, file.name, Math.max(decoded.naturalWidth, decoded.naturalHeight)));
     } catch (reason) { if (request === sequence.current) setError(reason instanceof Error && reason.message.startsWith('Choose') ? reason.message : 'This image could not be opened. Try another JPG, PNG, or WebP.'); }
     finally { if (request === sequence.current) { setLoading(false); onLoadingChange?.(false); } }
   }

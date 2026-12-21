@@ -6,6 +6,7 @@ import re
 from io import BytesIO
 from pathlib import Path
 from threading import Lock
+from time import perf_counter_ns
 
 from PIL import Image
 
@@ -17,6 +18,26 @@ FORMATS = {"image/jpeg": "JPEG", "image/png": "PNG", "image/webp": "WEBP"}
 REQUEST_ID = re.compile(
     r"[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}", re.IGNORECASE
 )
+
+
+class _WorkerTimer:
+    """Measure one job using the Transformers streamer callbacks without retaining tokens."""
+
+    def __init__(self):
+        self.started_ns = perf_counter_ns()
+        self.ttft_ms = None
+
+    def elapsed_ms(self):
+        return (perf_counter_ns() - self.started_ns) / 1_000_000
+
+    def put(self, token_ids):
+        # Batch-one greedy generation sends the prompt/BOS as [1, length],
+        # then each generated token (including EOS) on the CPU as [1].
+        if self.ttft_ms is None and token_ids.shape == (1,):
+            self.ttft_ms = self.elapsed_ms()
+
+    def end(self):
+        pass  # The worker returns a single decoded answer after generation.
 
 
 def _validate_generation(data):
@@ -70,6 +91,7 @@ def build_handler(server, commit):
     busy = Lock()
 
     async def handler(job):
+        timer = _WorkerTimer()
         try:
             data = job["input"]
             if not REQUEST_ID.fullmatch(data["request_id"]):
@@ -100,7 +122,9 @@ def build_handler(server, commit):
                 server.model.visual_token_num = data["visual_token_num"]
                 server.MAX_NEW_TOKENS = data["max_output_tokens"]
                 observations = {}
-                answer = await server._infer_model(image, data["question"].strip(), observations)
+                answer = await server._infer_model(
+                    image, data["question"].strip(), observations, streamer=timer
+                )
             finally:
                 server.model.visual_token_num = previous_visual
                 server.MAX_NEW_TOKENS = previous_output
@@ -115,8 +139,8 @@ def build_handler(server, commit):
                 "visual_token_num": observations["visual_tokens"],
                 "n_input_tokens": observations.get("multimodal_prompt_tokens"),
                 "n_output_tokens": observations.get("generated_token_steps"),
-                "ttft_ms": None,
-                "total_ms": None,
+                "ttft_ms": timer.ttft_ms,
+                "total_ms": timer.elapsed_ms(),
             }
         except Exception:  # noqa: BLE001
             # Never expose tokenizer or model exceptions in a RunPod result.

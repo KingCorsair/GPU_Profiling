@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { ArrowRight, Check, ChevronDown, RefreshCw, Send, Square } from 'lucide-react';
-import { ImagePicker, TokenImage, useDemoImage } from './TokenImageDemo';
+import { ImagePicker, sampleImage, TokenImage, useDemoImage } from './TokenImageDemo';
 import { generateLiveAnswer, LiveDemoError, readLiveConfig, warmLiveModel } from './live-api';
 import { imagePayload, matchingExecution } from './live-validation';
 import type { LiveAnswer, LiveGatewayConfig, LiveGenerateInput, LiveModelConfig } from './live-contract';
@@ -35,7 +35,7 @@ function Answer({ saved, baseline, pruningUnavailable = false }: { saved?: Saved
           <div><dt>Important-token ratio</dt><dd>{answer.important_ratio}</dd></div><div><dt>Output token cap</dt><dd>{saved.outputCap}</dd></div>
           <div><dt>GPU</dt><dd>{answer.gpu.join(', ') || 'Not reported'}</dd></div><div><dt>Source revision</dt><dd>{answer.git_commit ?? 'Not reported'}</dd></div>
           <div><dt>Request ID</dt><dd>{answer.request_id}</dd></div></dl>
-        <p>Metrics are reported by the server for this request. Unavailable metrics are left blank; no browser timing is substituted. Answers arrive together when generation completes.</p>
+        <p>The server sends the answer all at once. “Not reported” means the server omitted that measurement.</p>
       </details>
     </> : <div className="live-answer-placeholder"><p>{baseline ? 'Start with the full image.' : pruningUnavailable ? 'Pruned settings unavailable.' : 'Then try fewer tokens.'}</p>
       <span>{baseline ? 'Run 576 tokens to pin a baseline answer here.' : pruningUnavailable ? 'The connected service supports only the 576-token baseline. A lower token setting is needed to compare answers.' : 'Keep the same image and question to compare the actual answers.'}</span></div>}
@@ -44,6 +44,7 @@ function Answer({ saved, baseline, pruningUnavailable = false }: { saved?: Saved
 
 export default function LivePlayground() {
   const [image, setImage] = useDemoImage();
+  const usingSample = image === sampleImage;
   const [gateway, setGateway] = useState<LiveGatewayConfig | null>(null);
   const [model, setModel] = useState<LiveModelConfig | null>(null);
   const [operation, setOperation] = useState<Operation>('connecting');
@@ -137,10 +138,12 @@ export default function LivePlayground() {
     : gateway && !attemptedWarmup.current ? 'Complete visitor verification to start the model once. Your image is sent only when you run a request.'
     : 'A running model needs to be connected. You can explore the measured study in the meantime.';
   const runHint = availabilityError === 'monthly_limit' ? 'The monthly GPU allowance is exhausted.'
-    : !ready ? 'Connect to a ready model to run your image.' : !image.base64 ? 'Upload a JPG, PNG, or WebP image. The illustration is a preview only.'
+    : imageLoading ? 'Opening your image…'
+    : awaitingStart ? 'Select Start GPU above to enable Run.'
+    : !ready ? 'Wait for the model to be ready before running.'
     : !question.trim() ? 'Enter a question about your image.' : retryWait ? 'Please wait before sending another request.'
     : !verified ? 'Complete the visitor verification to continue.'
-    : `${tokens === 576 ? 'Baseline' : 'Pruned'} request · ${tokens} visual tokens · up to ${inputCap} output tokens.`;
+    : `${usingSample ? 'Sample image' : 'Uploaded image'} · ${tokens} visual tokens · up to ${inputCap} output tokens.`;
 
   function clearComparison() { setAnswers([]); setNotice(null); setError(null); }
   function consumeVerification() { const token = verification ?? undefined; setVerification(null); setVerificationKey((value) => value + 1); return token; }
@@ -165,7 +168,7 @@ export default function LivePlayground() {
   async function run() {
     if (!canRun || !gateway || !model || running.current) return;
     if (gateway.provider === 'runpod') {
-      if ((image.longestSide ?? 0) > 4096) { setError('Choose an image no larger than 4,096 pixels per side.'); return; }
+      if (image.longestSide > 4096) { setError('Choose an image no larger than 4,096 pixels per side.'); return; }
       if (question.includes('<image>')) { setError('Remove the <image> marker. The Playground adds it automatically.'); return; }
     }
     let payload: Pick<LiveGenerateInput, 'image_b64' | 'image_mime'>;
@@ -209,10 +212,10 @@ export default function LivePlayground() {
 
   return <div className="playground-page live-playground">
     <section className="intro play-intro" aria-labelledby="live-title"><p className="study-label">Live playground</p><h1 id="live-title">Ask about an image.</h1>
-      <p className="intro-copy">Ask the real model a question. Keep the full image as a baseline, then see what changes when it has fewer visual tokens.</p></section>
+      <p className="intro-copy">Try the sample image or upload your own. Run a full-image baseline, then compare the answer using fewer visual tokens.</p></section>
 
     <section className="live-connection" aria-labelledby="live-connection-title">
-      <div className="live-connection-copy"><div className="live-status-heading"><span className="live-status-dot" data-ready={!!ready && operation !== 'generating'} aria-hidden="true" />
+      <div className="live-connection-copy"><div className="live-status-heading"><span className="live-status-dot" data-status={status} aria-hidden="true" />
         <h2 id="live-connection-title" role="status">{status}</h2><span className="live-status-caption">Live GPU demo</span></div><p>{statusDetail}</p></div>
       {operation !== 'warming' && operation !== 'generating' && <button className="play-secondary-button" type="button" disabled={busy || retryWait > 0 || (awaitingStart && !verified)} onClick={() => void reconnect()}><RefreshCw size={14} aria-hidden="true" />{operation === 'connecting' ? 'Connecting…' : retryWait > 0 ? 'Wait before retrying' : awaitingStart ? 'Start GPU' : ready ? 'Reconnect' : 'Try connecting'}</button>}
     </section>
@@ -225,7 +228,7 @@ export default function LivePlayground() {
     {!ready && operation !== 'generating' && <p className="live-fallback"><a href="#/october">Explore the measured October study <ArrowRight size={14} aria-hidden="true" /></a><span>The study is available while the live model is offline or starting.</span></p>}
 
     <div className="play-workspace">
-      <section className="play-image-panel" aria-labelledby="live-image-title"><div className="play-panel-heading"><h2 id="live-image-title">1. Choose an image</h2><span className="live-field-note">Original image</span></div>
+      <section className="play-image-panel" aria-labelledby="live-image-title"><div className="play-panel-heading"><h2 id="live-image-title">1. Image</h2><span className="live-field-note">{usingSample ? 'Sample selected' : 'Your upload'}</span></div>
         <ImagePicker image={image} onChange={(next) => { setImage(next); clearComparison(); }} disabled={operation === 'generating'} onLoadingChange={setImageLoading} maxBytes={gateway?.max_image_bytes ?? 5 * 1024 * 1024} />
         <div className="play-image-preview"><TokenImage image={image} tokens={576} overlay={false} grid={false} /></div>
         <p className="play-overlay-note">The image stays unchanged. Token pruning happens inside the model; this preview does not claim to show its retained tokens.</p>
@@ -240,7 +243,7 @@ export default function LivePlayground() {
           <div className="live-fixed-settings"><span>Important-token ratio <b>{model?.important_ratio ?? 'Awaiting model'}</b></span><span>Output limit <b>{model ? `${inputCap} tokens` : 'Awaiting model'}</b></span></div>
           <div className="play-submit-row"><button type="submit" className="play-submit" disabled={!canRun}><Send size={15} aria-hidden="true" />{operation === 'generating' ? 'Generating answer…' : tokens === 576 ? 'Run baseline' : `Run with ${tokens} tokens`}</button>
             {operation === 'generating' && <button type="button" className="play-secondary-button" onClick={cancel}><Square size={12} aria-hidden="true" />Stop waiting</button>}</div>
-          <p className="play-run-hint">{runHint}</p><p className="play-upload-notice">Running sends this image and question to the team’s model service. Use an image you are comfortable sharing. Results stay in this page until you leave or change the input.</p>
+          <p className="play-run-hint">{runHint}</p><p className="play-upload-notice">Running sends {usingSample ? 'the sample image' : 'your uploaded image'} and your question to {gateway?.provider === 'runpod' ? 'RunPod' : 'the model service'}. Results stay on this page until you leave or change the input.</p>
         </form>
       </section>
     </div>
@@ -250,6 +253,7 @@ export default function LivePlayground() {
     <section className="play-history live-comparison" aria-labelledby="live-comparison-title"><div className="play-history-heading"><div><h2 id="live-comparison-title" ref={answerHeading} tabIndex={-1}>Compare the answers.</h2><p>Same image and question. Source and settings checked before answers are paired.</p></div>
       {answers.length > 0 && <button className="play-secondary-button" type="button" disabled={busy} onClick={clearComparison}>Clear answers</button>}</div>
       <div className="play-answer-list"><Answer baseline saved={baseline} /><Answer baseline={false} saved={pruningUnavailable ? undefined : pruned} pruningUnavailable={pruningUnavailable} /></div>
+      {answers.length > 0 && gateway?.provider === 'runpod' && <p className="play-history-note">RunPod measures from the moment the worker receives your request to the first generated token and to the completed answer. Both times exclude queueing, startup and network delays.</p>}
       <p className="play-history-note">A live request demonstrates model behavior. It does not measure accuracy or establish a speedup. For controlled throughput and latency results, <a href="#/october">read the measured study</a>.</p>
     </section>
   </div>;

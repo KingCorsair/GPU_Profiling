@@ -256,7 +256,7 @@ class TokenObservationTests(unittest.TestCase):
 
 
 class ModelBoundaryTests(unittest.TestCase):
-    def run_model(self, extended, break_observation=False):
+    def run_model(self, extended, break_observation=False, *, streamer=None):
         events = []
 
         class Tensor:
@@ -317,14 +317,24 @@ class ModelBoundaryTests(unittest.TestCase):
         with patch.dict(sys.modules, modules), patch.object(server, "model", model), patch.object(server, "tokenizer", tokenizer), \
              patch.object(server, "MODE", "model"), patch.object(server, "EXTENDED_HTTP_OBSERVATIONS", extended), \
              patch.object(server, "PROVENANCE", {"runtime": {"transformers": "4.37.2"}}):
-            result = asyncio.run(server.infer(server.InferRequest(image_b64="aGVsbG8=", question="test", request_id="r2")))
+            if streamer is None:
+                result = asyncio.run(server.infer(server.InferRequest(image_b64="aGVsbG8=", question="test", request_id="r2")))
+            else:
+                result = asyncio.run(server._infer_model(b"hello", "test", {}, streamer=streamer))
         call = next(event for event in events if event[0] == "generate")
         self.assertEqual(call[1], (prompt,))
-        self.assertEqual(call[2], dict(images=pixels, image_sizes=[(336, 336)], do_sample=False, max_new_tokens=server.MAX_NEW_TOKENS, use_cache=True))
+        expected = dict(images=pixels, image_sizes=[(336, 336)], do_sample=False, max_new_tokens=server.MAX_NEW_TOKENS, use_cache=True)
+        if streamer is not None:
+            expected["streamer"] = streamer
+        self.assertEqual(call[2], expected)
         decoded = next(event for event in events if event[0] == "decode")
         self.assertIs(decoded[1], output)
         self.assertEqual(decoded[2], {"skip_special_tokens": True})
         return result, events
+
+    def test_worker_streamer_reaches_generate_without_changing_decode(self):
+        answer, _ = self.run_model(False, streamer=object())
+        self.assertEqual(answer, "Hi🙂")
 
     def test_observations_do_not_change_generation_or_decode_and_off_adds_no_tensor_inspection(self):
         off, off_events = self.run_model(False)
