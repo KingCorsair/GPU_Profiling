@@ -7,26 +7,31 @@ const messages: Record<string, string> = {
   quota_exceeded: 'The live demo has reached its usage allowance. Please try again later or explore the recorded study.',
   monthly_limit: 'The monthly GPU allowance is exhausted. Try again next month or explore the recorded study.',
   rate_limited: 'Please wait before sending another request.',
-  busy: 'The model is helping another visitor. Please try again shortly.',
+  busy: 'A previous request from you or another visitor may still be running. Please try again shortly.',
   starting: 'The model is still starting. Please try connecting again shortly.',
   verification_failed: 'The verification expired or could not be accepted. Complete the new verification and try again.',
   invalid_request: 'The request could not be accepted. Check your image, question, and selected settings.',
   payload_too_large: 'The image is too large for this demo. Choose an image no larger than 5 MB.',
   upstream_timeout: 'The model took too long to respond. It may still be processing the request.',
+  runpod_queue_timeout: 'RunPod last reported the request in the queue. A worker may be starting or waiting for GPU capacity.',
   upstream_unavailable: 'The model service is not connected. You can explore the recorded study while it is unavailable.',
   duplicate_request: 'This request was already submitted. Wait for the current request to finish before trying again.',
   session_required: 'Your demo session expired. Reconnect to start a new session.',
   gateway_unavailable: 'The live gateway is not configured or could not be reached. The recorded study remains available.',
 };
 
+export function liveErrorMessage(code: string) {
+  return messages[code] ?? 'The live request could not be completed. Please try again later.';
+}
+
 export class LiveDemoError extends Error {
   constructor(public code: string, public retryAfterSeconds?: number) {
-    super(messages[code] ?? 'The live request could not be completed. Please try again later.');
+    super(liveErrorMessage(code));
     this.name = 'LiveDemoError';
   }
 }
 
-export function parseApiError(status: number, body: unknown): LiveDemoError {
+export function parseApiError(status: number, body: unknown, retryHeader?: string | null): LiveDemoError {
   const nested = typeof body === 'object' && body !== null && 'error' in body ? body.error : null;
   const value = typeof nested === 'object' && nested !== null ? nested as Record<string, unknown> : {};
   const aliases: Record<string, string> = { live_disabled: 'disabled', verification_required: 'verification_failed',
@@ -43,7 +48,9 @@ export function parseApiError(status: number, body: unknown): LiveDemoError {
     : status === 429 ? 'rate_limited' : status === 413 ? 'payload_too_large' : status === 403 ? 'verification_failed'
       : status === 409 ? 'busy' : status === 504 ? 'upstream_timeout' : [404, 502, 503].includes(status) ? 'upstream_unavailable' : 'unknown';
   const retry = value.retry_after_seconds;
-  return new LiveDemoError(code, typeof retry === 'number' && Number.isFinite(retry) && retry >= 0 && retry <= 86400 ? Math.ceil(retry) : undefined);
+  const seconds = typeof retry === 'number' && retry >= 0 && retry <= 86400 ? Math.ceil(retry) : undefined;
+  const header = retryHeader && /^\d+$/.test(retryHeader) && Number(retryHeader) <= 86400 ? Number(retryHeader) : undefined;
+  return new LiveDemoError(code, seconds ?? header);
 }
 
 async function json(path: 'config' | 'warmup' | 'generate', options: RequestInit = {}): Promise<unknown> {
@@ -53,8 +60,8 @@ async function json(path: 'config' | 'warmup' | 'generate', options: RequestInit
     const response = await fetch(`/api/live/${path}`, { ...options, signal, credentials: 'same-origin', redirect: 'error', cache: 'no-store' });
     let body: unknown;
     try { body = await response.json(); }
-    catch { if (signal.aborted) throw signal.reason; if (!response.ok) throw parseApiError(response.status, null); throw new LiveDemoError('upstream_unavailable'); }
-    if (!response.ok) throw parseApiError(response.status, body);
+    catch { if (signal.aborted) throw signal.reason; if (response.ok) throw new LiveDemoError('upstream_unavailable'); }
+    if (!response.ok) throw parseApiError(response.status, body, response.headers.get('retry-after'));
     return body;
   } catch (failure) {
     if (options.signal?.aborted) throw options.signal.reason;
@@ -72,18 +79,31 @@ export function readLiveConfig(): Promise<LiveGatewayConfig> {
 
 // One request across React StrictMode's mount cycle and quick route re-entry.
 // No timers, polling, or periodic refresh: the Playground requests each startup explicitly.
-let warmup: { promise: Promise<LiveModelConfig>; completedAt: number | null } | null = null;
+const warmupHoldMs = 30_000;
+type Warmup = { promise: Promise<LiveModelConfig>; until: number; retryCode?: string };
+let warmup: Warmup | null = null;
+
+// A remount must neither restart a cooldown nor bypass a longer gateway delay.
+export function warmupCooldown() {
+  return warmup?.retryCode && warmup.until > Date.now() ? { code: warmup.retryCode, until: warmup.until } : null;
+}
+
 export function warmLiveModel(turnstileToken?: string): Promise<LiveModelConfig> {
-  if (warmup && (warmup.completedAt === null || Date.now() - warmup.completedAt < 30_000)) return warmup.promise;
-  const entry: NonNullable<typeof warmup> = { completedAt: null, promise: Promise.resolve(null as unknown as LiveModelConfig) };
-  entry.promise = json('warmup', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+  if (warmup && Date.now() < warmup.until) return warmup.promise;
+  const promise = json('warmup', { method: 'POST', headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ request_id: crypto.randomUUID(), ...(turnstileToken ? { turnstile_token: turnstileToken } : {}) }),
-  }).then(parseModelConfig).finally(() => {
-    // Hold failures briefly as well: automatic remounts must not retry billable calls.
-    entry.completedAt = Date.now();
+  }).then(parseModelConfig);
+  const entry: Warmup = { promise, until: Infinity };
+  void promise.then(config => {
+    entry.until = Date.now() + warmupHoldMs;
+    if (config.state !== 'READY') entry.retryCode = config.state.toLowerCase();
+  }, failure => {
+    const delay = failure instanceof LiveDemoError ? failure.retryAfterSeconds ?? 0 : 0;
+    entry.until = Date.now() + Math.max(warmupHoldMs, delay * 1000);
+    entry.retryCode = failure instanceof LiveDemoError ? failure.code : 'unknown';
   });
   warmup = entry;
-  return entry.promise;
+  return promise;
 }
 
 export async function generateLiveAnswer(input: LiveGenerateInput, config: LiveModelConfig, signal?: AbortSignal): Promise<LiveAnswer> {

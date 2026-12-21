@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { generateLiveAnswer, LiveDemoError, parseApiError, readLiveConfig, warmLiveModel } from '../src/live-api.ts';
+import { generateLiveAnswer, LiveDemoError, parseApiError, readLiveConfig, warmLiveModel, warmupCooldown } from '../src/live-api.ts';
+import { connectionIssue, retryLabel, watchRetry } from '../src/live-retry.ts';
 import { imagePayload, matchingExecution, parseGatewayConfig, parseLiveAnswer, parseModelConfig } from '../src/live-validation.ts';
 import type { LiveAnswer, LiveGatewayConfig, LiveGenerateInput, LiveModelConfig } from '../src/live-contract.ts';
 
@@ -74,6 +75,9 @@ test('error rendering uses only fixed messages and bounded retry hints', () => {
   assert.equal(failure.retryAfterSeconds, 13);
   assert.doesNotMatch(failure.message, /private|secret|upstream URL/);
   assert.equal(parseApiError(500, { error: { code: 'unknown-private-server-trace', message: 'secret', retry_after_seconds: Infinity } }).retryAfterSeconds, undefined);
+  assert.equal(parseApiError(504, null, '120').retryAfterSeconds, 120);
+  assert.equal(parseApiError(504, null, '86401').retryAfterSeconds, undefined);
+  assert.equal(parseApiError(504, null, 'bogus').retryAfterSeconds, undefined);
   assert.equal(parseApiError(409, { error: { code: 'model_busy' } }).code, 'busy');
   assert.equal(parseApiError(503, { error: { code: 'live_disabled' } }).code, 'disabled');
   assert.equal(parseApiError(400, { error: { code: 'session_required' } }).code, 'session_required');
@@ -124,6 +128,90 @@ test('warmup is shared throughout slow startup and cached across immediate remou
   assert.equal(bodies.length, 2);
   finish(json(config()));
   await next;
+});
+
+test('failed warmups count down once across route changes and require a fresh request after expiry', async t => {
+  let now = Date.UTC(2026, 11, 21);
+  t.mock.method(Date, 'now', () => now);
+  const fetch = t.mock.method(globalThis, 'fetch', async () => json({
+    error: { code: 'runpod_queue_timeout', message: 'secret', retry_after_seconds: 120 },
+  }, 504));
+  const first = warmLiveModel();
+  await assert.rejects(first, /queue/);
+  const until = now + 120_000;
+  assert.deepEqual(warmupCooldown(), { code: 'runpod_queue_timeout', until });
+  assert.equal(retryLabel(until, now), 'Retry in 2m 0s');
+  now += 31_000;
+  assert.equal(warmLiveModel(), first);
+  assert.equal(warmupCooldown()?.until, until);
+  assert.equal(retryLabel(until, now), 'Retry in 1m 29s');
+  now = until - 1;
+  assert.equal(retryLabel(until, now), 'Retry in 1s');
+  assert.equal(warmLiveModel(), first);
+  now++;
+  assert.equal(warmupCooldown(), null);
+  assert.equal(retryLabel(until, now), null);
+  assert.equal(fetch.mock.callCount(), 1);
+  fetch.mock.mockImplementation(async () => json(config()));
+  assert.equal((await warmLiveModel()).state, 'READY');
+  assert.equal(fetch.mock.callCount(), 2);
+  assert.equal(warmupCooldown(), null);
+});
+
+test('countdown unlocks once at expiry or on tab resume, and stops on unmount without network activity', t => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 1000 });
+  const fetch = t.mock.method(globalThis, 'fetch', async () => json(config()));
+  const visibility = new EventTarget();
+  const changes: (string | null)[] = [];
+  const start = () => watchRetry(Date.now() + 1500, label => changes.push(label), visibility);
+  start();
+  t.mock.timers.tick(500);
+  t.mock.timers.tick(999);
+  assert.deepEqual(changes, ['Retry in 2s', 'Retry in 1s']);
+  t.mock.timers.tick(1);
+  visibility.dispatchEvent(new Event('visibilitychange'));
+  assert.deepEqual(changes, ['Retry in 2s', 'Retry in 1s', null]);
+  changes.length = 0;
+  start();
+  t.mock.timers.setTime(Date.now() + 6000);
+  visibility.dispatchEvent(new Event('visibilitychange'));
+  assert.deepEqual(changes, ['Retry in 2s', null]);
+  changes.length = 0;
+  const stop = start();
+  stop();
+  t.mock.timers.tick(2000);
+  visibility.dispatchEvent(new Event('visibilitychange'));
+  assert.deepEqual(changes, ['Retry in 2s']);
+  assert.equal(fetch.mock.callCount(), 0);
+});
+
+test('short retry hints and unready models retain the 30-second warmup guard', async t => {
+  let now = Date.UTC(2026, 11, 22);
+  t.mock.method(Date, 'now', () => now);
+  const fetch = t.mock.method(globalThis, 'fetch', async () => json({ error: { code: 'model_busy', retry_after_seconds: 5 } }, 503));
+  await assert.rejects(warmLiveModel(), LiveDemoError);
+  assert.deepEqual(warmupCooldown(), { code: 'busy', until: now + 30_000 });
+  now += 30_000;
+  fetch.mock.mockImplementation(async () => json({ ...config(), state: 'STARTING' }));
+  await warmLiveModel();
+  assert.deepEqual(warmupCooldown(), { code: 'starting', until: now + 30_000 });
+  now += 60_000;
+  assert.equal(warmupCooldown(), null);
+  assert.equal(fetch.mock.callCount(), 2);
+});
+
+test('only a confirmed RunPod queue timeout claims a queued job', () => {
+  const queued = connectionIssue('runpod_queue_timeout', true);
+  assert.match(queued.detail, /queue/);
+  assert.match(queued.detail, /GPU capacity/);
+  const timeout = connectionIssue('upstream_timeout', true);
+  assert.notEqual(queued.title, timeout.title);
+  assert.doesNotMatch(timeout.detail, /queue/);
+  assert.doesNotMatch(connectionIssue('upstream_timeout', false).detail, /RunPod/);
+  assert.equal(connectionIssue('busy', true).title, 'Busy');
+  assert.equal(connectionIssue('starting', true).title, 'Starting');
+  assert.equal(connectionIssue('quota_exceeded', true).title, 'Daily limit reached');
+  assert.equal(connectionIssue('monthly_limit', true).title, 'Monthly limit reached');
 });
 
 test('generation sends the selected contract and validates the returned request and model snapshot', async (t) => {

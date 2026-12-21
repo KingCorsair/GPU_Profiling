@@ -364,7 +364,7 @@ test('RunPod warms once, follows pending job ID and unwraps validated generation
 
 test('the bundled sample passes the RunPod gateway for baseline and pruned runs without an upload', async (t) => {
   // Load the real Vite asset so an SVG or a plain file URL cannot silently disable Run.
-  const vite = await createServer({ configFile: false, envFile: false, server: { middlewareMode: true, hmr: false, watch: null },
+  const vite = await createServer({ configFile: false, envFile: false, server: { middlewareMode: true, hmr: false, ws: false, watch: null },
     optimizeDeps: { noDiscovery: true } });
   t.after(() => vite.close());
   const { sampleImage } = await vite.ssrLoadModule('/src/TokenImageDemo.tsx');
@@ -388,6 +388,40 @@ test('the bundled sample passes the RunPod gateway for baseline and pruned runs 
     const result = await (await f.send('generate', input, cookie)).json();
     assert.deepEqual(parseLiveAnswer(result, input, model), { ...answer(input), ...timings });
     assert.equal(JSON.parse(String(f.calls.at(-1)?.init?.body)).input.image_b64, sampleImage.base64);
+  }
+});
+
+test('a RunPod timeout reports only the remaining lease and distinguishes a queued job from a running one', async t => {
+  let now = Date.UTC(2026, 11, 21, 12);
+  t.mock.method(Date, 'now', () => now);
+  let timeout: AbortController;
+  t.mock.method(AbortSignal, 'timeout', () => (timeout = new AbortController()).signal);
+  for (const status of ['IN_QUEUE', 'IN_PROGRESS']) {
+    const f = runpodFixture();
+    const cookie = await f.cookie();
+    const advance = (ms: number) => { now += ms; f.advance(ms); };
+    const start = () => f.send('warmup', { request_id: crypto.randomUUID() }, cookie);
+    f.replaceFetch(async (_, init) => {
+      if (init?.method === 'POST') return Response.json({ id: 'job', status });
+      advance(LIVE_LIMITS.upstreamTimeoutMs);
+      timeout.abort();
+      throw new Error('private upstream details');
+    });
+    const failed = await start();
+    assert.equal(failed.status, 504);
+    assert.equal(failed.headers.get('retry-after'), '120');
+    const { error } = await failed.json();
+    assert.equal(error.retry_after_seconds, 120);
+    assert.equal(error.code, status === 'IN_QUEUE' ? 'runpod_queue_timeout' : 'model_timeout');
+    assert.doesNotMatch(error.message, /private|secret-runpod/);
+    advance(119_999);
+    assert.equal(await code(await start()), 'model_busy');
+    assert.deepEqual(f.calls.map(call => call.init?.method), ['POST', 'GET']);
+    assert.equal(f.storage.entries.get('runpod-month-2026-12'), 25);
+    advance(1);
+    f.replaceFetch(async () => Response.json({ id: 'retry', status: 'COMPLETED', output: model }));
+    assert.equal((await start()).status, 200);
+    assert.equal(f.storage.entries.get('runpod-month-2026-12'), 50);
   }
 });
 

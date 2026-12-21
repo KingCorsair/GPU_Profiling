@@ -2,6 +2,7 @@
 .live-playground .intro-copy { max-width: 700px; }
 .live-connection { display: flex; align-items: center; justify-content: space-between; gap: 24px; border: 1px solid var(--line); border-radius: 8px; padding: 20px 24px; background: var(--surface); }
 .live-connection-copy { min-width: 0; }
+.live-connection .play-secondary-button { min-width: 145px; font-variant-numeric: tabular-nums; }
 .live-status-heading { display: flex; align-items: center; gap: 9px; }
 .live-status-heading h2 { font-size: 15px; font-weight: 500; letter-spacing: 0; }
 .live-status-dot {
@@ -22,7 +23,7 @@
   --ready-green: #48f58a;
 }
 .live-status-dot:is([data-status="Ready"], [data-status="Running"]) { color: var(--ready-green); }
-.live-status-dot:is([data-status="Connecting"], [data-status="Starting"], [data-status="Busy"]) { color: var(--pending-amber); }
+.live-status-dot:is([data-status="Connecting"], [data-status="Starting"], [data-status="Busy"], [data-status="GPU wait timed out"], [data-status="Request timed out"], [data-status="Rate limited"]) { color: var(--pending-amber); }
 @media (prefers-reduced-motion: no-preference) {
   .live-status-dot:is([data-status="Connecting"], [data-status="Starting"]) {
     animation: live-status-pulse 1.4s ease-in-out infinite;

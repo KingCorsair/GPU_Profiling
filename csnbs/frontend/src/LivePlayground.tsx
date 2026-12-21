@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState } from 'react';
 import { ArrowRight, Check, ChevronDown, RefreshCw, Send, Square } from 'lucide-react';
 import { ImagePicker, sampleImage, TokenImage, useDemoImage } from './TokenImageDemo';
-import { generateLiveAnswer, LiveDemoError, readLiveConfig, warmLiveModel } from './live-api';
+import { generateLiveAnswer, LiveDemoError, readLiveConfig, warmLiveModel, warmupCooldown } from './live-api';
+import { connectionIssue, retryLabel, watchRetry } from './live-retry';
 import { imagePayload, matchingExecution } from './live-validation';
 import type { LiveAnswer, LiveGatewayConfig, LiveGenerateInput, LiveModelConfig } from './live-contract';
 import { RUNPOD_ALLOWANCE } from './live-contract';
@@ -14,6 +15,16 @@ type Operation = 'connecting' | 'warming' | 'generating' | null;
 const formatMs = (value: number | null) => value === null ? 'Not reported' : `${value.toLocaleString('en-US', { maximumFractionDigits: 1 })} ms`;
 const message = (failure: unknown) => failure instanceof Error ? failure.message : 'The live request could not be completed. Please try again.';
 const suggestions = ['Describe the scene.', 'What text can you read?', 'How many objects are there?'];
+
+// Only the label ticks. Expiry unlocks the control without submitting a warmup.
+function RetryCountdown({ until, onExpire }: { until: number; onExpire: () => void }) {
+  const [label, setLabel] = useState(() => retryLabel(until, Date.now()));
+  useEffect(() => watchRetry(until, value => {
+    if (value === null) onExpire();
+    else setLabel(value);
+  }), [until, onExpire]);
+  return label;
+}
 
 function Answer({ saved, baseline, pruningUnavailable = false }: { saved?: SavedAnswer; baseline: boolean; pruningUnavailable?: boolean }) {
   const answer = saved?.answer;
@@ -58,7 +69,7 @@ export default function LivePlayground() {
   const [availabilityError, setAvailabilityError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [answers, setAnswers] = useState<SavedAnswer[]>([]);
-  const [retryWait, setRetryWait] = useState(0);
+  const [retryUntil, setRetryUntil] = useState(0);
   const mounted = useRef(false);
   const attemptedWarmup = useRef(false);
   const requestedStartup = useRef(false);
@@ -71,18 +82,24 @@ export default function LivePlayground() {
     return () => { mounted.current = false; controller.current?.abort(); };
   }, []);
 
-  useEffect(() => {
-    let active = true;
-    void readLiveConfig().then((config) => { if (active) { setGateway(config); setOperation(null); } })
-      .catch((failure) => { if (active) { setError(message(failure)); setOperation(null); } });
-    return () => { active = false; };
-  }, []);
+  function applyWarmupCooldown() {
+    const retry = warmupCooldown();
+    if (!retry) return;
+    attemptedWarmup.current = true;
+    setAvailabilityError(retry.code);
+    setRetryUntil(retry.until);
+  }
 
   useEffect(() => {
-    if (retryWait === 0) return;
-    const timer = window.setTimeout(() => setRetryWait(0), retryWait * 1000);
-    return () => clearTimeout(timer);
-  }, [retryWait]);
+    let active = true;
+    void readLiveConfig().then((config) => {
+      if (!active) return;
+      if (config.enabled && config.provider === 'runpod') applyWarmupCooldown();
+      setGateway(config);
+      setOperation(null);
+    }).catch((failure) => { if (active) { setError(message(failure)); setOperation(null); } });
+    return () => { active = false; };
+  }, []);
 
   useEffect(() => {
     if (!gateway?.enabled || attemptedWarmup.current || (!gateway.local_development && !verification)) return;
@@ -99,36 +116,35 @@ export default function LivePlayground() {
       setModel(config);
       setTokens((current) => config.visual_token_options.includes(current) ? current : 576);
       setPrunedTokens((current) => config.visual_token_options.includes(current) && current !== 576 ? current : config.visual_token_options.find((value) => value < 576) ?? 128);
-      if (config.state !== 'READY') setRetryWait(30);
+      if (config.state !== 'READY') applyWarmupCooldown();
     }).catch((failure) => {
       if (!mounted.current) return;
-      setError(message(failure));
-      if (failure instanceof LiveDemoError && failure.code === 'monthly_limit') setAvailabilityError(failure.code);
-      setRetryWait(Math.max(30, failure instanceof LiveDemoError ? failure.retryAfterSeconds ?? 0 : 0));
+      applyWarmupCooldown();
+      if (!(failure instanceof LiveDemoError)) setError(message(failure));
     }).finally(() => { if (mounted.current) setOperation(null); });
   }, [gateway, verification]);
 
   const busy = operation !== null || imageLoading;
   const verified = gateway?.local_development || !!verification;
-  const awaitingStart = gateway?.provider === 'runpod' && !attemptedWarmup.current && !requestedStartup.current;
+  const runpod = gateway?.provider === 'runpod';
+  const awaitingStart = runpod && !attemptedWarmup.current && !requestedStartup.current;
+  const issue = availabilityError && connectionIssue(availabilityError, runpod);
+  const canConnect = !busy && !retryUntil && (!runpod || verified);
   const ready = gateway?.enabled && model?.state === 'READY' && !availabilityError;
-  const canRun = !!ready && !!verified && !!image.base64 && !!question.trim() && !busy && retryWait === 0;
+  const canRun = !!ready && !!verified && !!image.base64 && !!question.trim() && !busy && !retryUntil;
   const currentAnswers = answers.filter((entry) => entry.imageSrc === image.src && entry.question === question.trim());
   const baseline = currentAnswers.find((entry) => entry.answer.visual_token_num === 576);
   const pruned = currentAnswers.find((entry) => entry.answer.visual_token_num === prunedTokens);
   const inputCap = Math.min(gateway?.max_output_tokens ?? 128, model?.max_output_tokens ?? 128);
   const pruningUnavailable = model !== null && !model.visual_token_options.some((value) => value < 576);
   const status = operation === 'connecting' ? 'Connecting' : operation === 'warming' ? 'Starting' : operation === 'generating' ? 'Running'
-    : availabilityError === 'monthly_limit' ? 'Monthly limit reached'
-    : availabilityError === 'quota_exceeded' ? 'Usage limit reached' : availabilityError === 'busy' ? 'Busy'
-      : availabilityError ? 'Connection needed' : !gateway?.enabled ? 'Offline' : model?.state === 'READY' ? 'Ready' : model?.state === 'BUSY' ? 'Busy' : model?.state === 'STARTING' ? 'Starting'
+    : issue ? issue.title : !gateway?.enabled ? 'Offline' : model?.state === 'READY' ? 'Ready' : model?.state === 'BUSY' ? 'Busy' : model?.state === 'STARTING' ? 'Starting'
       : !gateway.local_development && !verification && !attemptedWarmup.current ? 'Verify to start' : awaitingStart ? 'On standby' : 'Offline';
   const statusDetail = operation === 'connecting' ? 'Checking whether the live demo is available.'
+    : operation === 'warming' && runpod ? 'Waiting for RunPod to assign a GPU and load the model. This can take a few minutes if capacity is limited.'
     : operation === 'warming' ? 'Starting the model. A cold start can take a few minutes. You can prepare an image and question while it loads.'
     : operation === 'generating' ? 'The model is generating an answer. The full response will appear when it finishes.'
-    : availabilityError === 'monthly_limit' ? 'The GPU allowance resets on the first day of next month at 00:00 UTC.'
-    : availabilityError === 'quota_exceeded' ? 'The demo has reached its allowance. The measured study remains available.'
-    : availabilityError === 'busy' ? 'The model is helping another visitor. Try connecting again shortly.'
+    : issue ? issue.detail
     : gateway?.enabled === false ? 'Live inference is switched off. The project and measured study are still available.'
     : awaitingStart && !verified ? 'Complete visitor verification before starting the GPU.'
     : awaitingStart ? 'Select Start GPU when you are ready. Starting the model uses paid GPU time.'
@@ -141,7 +157,7 @@ export default function LivePlayground() {
     : imageLoading ? 'Opening your image…'
     : awaitingStart ? 'Select Start GPU above to enable Run.'
     : !ready ? 'Wait for the model to be ready before running.'
-    : !question.trim() ? 'Enter a question about your image.' : retryWait ? 'Please wait before sending another request.'
+    : !question.trim() ? 'Enter a question about your image.' : retryUntil ? 'Please wait before sending another request.'
     : !verified ? 'Complete the visitor verification to continue.'
     : `${usingSample ? 'Sample image' : 'Uploaded image'} · ${tokens} visual tokens · up to ${inputCap} output tokens.`;
 
@@ -149,7 +165,7 @@ export default function LivePlayground() {
   function consumeVerification() { const token = verification ?? undefined; setVerification(null); setVerificationKey((value) => value + 1); return token; }
 
   async function reconnect() {
-    if (busy || retryWait > 0 || running.current) return;
+    if (!canConnect || running.current) return;
     running.current = true;
     setOperation('connecting');
     setError(null);
@@ -159,7 +175,8 @@ export default function LivePlayground() {
       const config = await readLiveConfig();
       if (!mounted.current) return;
       attemptedWarmup.current = false;
-      requestedStartup.current = true;
+      // A config-only reconnection must not turn into an unexpected paid startup.
+      requestedStartup.current = runpod && config.provider === 'runpod';
       setGateway(config);
     } catch (failure) { if (mounted.current) setError(message(failure)); }
     finally { running.current = false; if (mounted.current) setOperation(null); }
@@ -199,7 +216,7 @@ export default function LivePlayground() {
       if (abort.signal.aborted || !mounted.current) return;
       setError(message(failure));
       if (failure instanceof LiveDemoError && ['monthly_limit', 'quota_exceeded', 'disabled', 'busy', 'upstream_unavailable', 'gateway_unavailable', 'session_required', 'starting'].includes(failure.code)) setAvailabilityError(failure.code);
-      if (failure instanceof LiveDemoError && failure.retryAfterSeconds) setRetryWait(failure.retryAfterSeconds);
+      if (failure instanceof LiveDemoError && failure.retryAfterSeconds) setRetryUntil(Date.now() + failure.retryAfterSeconds * 1000);
     } finally {
       if (controller.current === abort) { controller.current = null; running.current = false; if (mounted.current) setOperation(null); }
     }
@@ -216,8 +233,14 @@ export default function LivePlayground() {
 
     <section className="live-connection" aria-labelledby="live-connection-title">
       <div className="live-connection-copy"><div className="live-status-heading"><span className="live-status-dot" data-status={status} aria-hidden="true" />
-        <h2 id="live-connection-title" role="status">{status}</h2><span className="live-status-caption">Live GPU demo</span></div><p>{statusDetail}</p></div>
-      {operation !== 'warming' && operation !== 'generating' && <button className="play-secondary-button" type="button" disabled={busy || retryWait > 0 || (awaitingStart && !verified)} onClick={() => void reconnect()}><RefreshCw size={14} aria-hidden="true" />{operation === 'connecting' ? 'Connecting…' : retryWait > 0 ? 'Wait before retrying' : awaitingStart ? 'Start GPU' : ready ? 'Reconnect' : 'Try connecting'}</button>}
+        <h2 id="live-connection-title" role="status">{status}</h2><span className="live-status-caption">Live GPU demo</span></div>
+        <p id="live-connection-detail">{statusDetail}</p></div>
+      {operation !== 'warming' && operation !== 'generating' &&
+        <button className="play-secondary-button" type="button" disabled={!canConnect} aria-describedby="live-connection-detail" onClick={() => void reconnect()}>
+          <RefreshCw size={14} aria-hidden="true" />
+          {operation === 'connecting' ? 'Connecting…' : retryUntil ? <RetryCountdown until={retryUntil} onExpire={() => setRetryUntil(0)} />
+            : runpod && !verified ? 'Verify to start' : awaitingStart ? 'Start GPU' : ready ? 'Reconnect' : runpod ? 'Retry GPU startup' : 'Try connecting'}
+        </button>}
     </section>
     {gateway?.local_development && <p className="live-local-note">Local development · visitor verification is disabled by the local gateway.</p>}
     {gateway?.provider === 'runpod' && <p className="live-local-note">
@@ -248,7 +271,7 @@ export default function LivePlayground() {
       </section>
     </div>
 
-    <div className="play-request-status" aria-live="polite">{error && <p className="play-error" role="alert">{error}</p>}{notice && <p>{notice}</p>}{retryWait > 0 && <p>Retry becomes available after {retryWait} seconds.</p>}</div>
+    <div className="play-request-status" aria-live="polite">{error && <p className="play-error" role="alert">{error}</p>}{notice && <p>{notice}</p>}</div>
 
     <section className="play-history live-comparison" aria-labelledby="live-comparison-title"><div className="play-history-heading"><div><h2 id="live-comparison-title" ref={answerHeading} tabIndex={-1}>Compare the answers.</h2><p>Same image and question. Source and settings checked before answers are paired.</p></div>
       {answers.length > 0 && <button className="play-secondary-button" type="button" disabled={busy} onClick={clearComparison}>Clear answers</button>}</div>

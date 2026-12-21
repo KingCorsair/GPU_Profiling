@@ -123,6 +123,18 @@ and worker share the [live contract](../src/live-contract.ts). The gateway
 limits execution to 120 seconds and sets job TTL to 180 seconds.
 [RunPod API reference](https://docs.runpod.io/serverless/endpoints/operation-reference).
 
+If the gateway times out while the last confirmed job state was `IN_QUEUE`,
+the Playground shows **GPU wait timed out**. Check the endpoint's **Workers**
+tab for capacity. A queue can also mean that a worker is starting. A timeout
+without a confirmed queue state cannot establish a capacity shortage.
+
+The gateway keeps the original 240-second admission lease when completion is
+uncertain. Its retry hint covers only the remaining time, typically about 120
+seconds after a 120-second wait. The Playground keeps a minimum 30-second
+warmup hold and honors longer retry hints. When the countdown ends, **Retry GPU
+startup** submits a new, potentially billable warmup only if clicked. The timer
+does not check GPU availability or submit jobs.
+
 ## Production configuration and account ownership
 
 Before a teammate chooses to deploy, that teammate must supply their hosting

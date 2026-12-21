@@ -221,6 +221,8 @@ async function limiter(env: GatewayEnv, operation: string, body: unknown): Promi
   }));
 }
 
+class RunPodQueueTimeout extends Error {}
+
 // Return only after a terminal response or a definitive submission rejection.
 // A lost response, malformed job or timeout must leave the admission lease in place.
 async function runpodJob(fetcher: typeof fetch, endpoint: URL, key: string, action: Kind,
@@ -251,11 +253,18 @@ async function runpodJob(fetcher: typeof fetch, endpoint: URL, key: string, acti
     if (job.status === 'FAILED' && job.error === 'invalid_request') return { status: 400, result: null };
     if (job.status === 'FAILED' || job.status === 'CANCELLED' || job.status === 'TIMED_OUT') return { status: 502, result: null };
     if (job.status !== 'IN_QUEUE' && job.status !== 'IN_PROGRESS') break;
-    if (attempt > 0) await new Promise(resolve => setTimeout(resolve, Math.min(4_000, attempt * 1_000)));
-    signal.throwIfAborted();
-    const status = await fetcher(`${endpoint}/status/${id}`, { ...options, method: 'GET' });
-    if (!status.ok) throw new Error('Unknown job status');
-    job = await readJSON(status, limit);
+    const queued = job.status === 'IN_QUEUE';
+    try {
+      if (attempt > 0) await new Promise(resolve => setTimeout(resolve, Math.min(4_000, attempt * 1_000)));
+      signal.throwIfAborted();
+      const status = await fetcher(`${endpoint}/status/${id}`, { ...options, method: 'GET' });
+      if (!status.ok) throw new Error('Unknown job status');
+      job = await readJSON(status, limit);
+    } catch (error) {
+      // Only a confirmed queue state supports this diagnosis. A lost POST does not.
+      if (queued && signal.aborted) throw new RunPodQueueTimeout();
+      throw error;
+    }
   }
   throw new Error('Unrecognized job response');
 }
@@ -301,7 +310,7 @@ export async function handleLiveRequest(request: Request, env: GatewayEnv, depen
     const admission = await limiter(env, 'admit', { kind, request_id: raw.request_id, browser, ip: ipHash, runpod: runtime.runpod,
       ...(input ? { settings: { visual_token_num: input.visual_token_num, important_ratio: input.important_ratio, max_output_tokens: input.max_output_tokens } } : {}) });
     if (!admission.ok) return admission;
-    const admitted = await admission.json() as { admitted?: boolean; reservedCents?: number; config?: LiveModelConfig };
+    const admitted = await admission.json() as { admitted?: boolean; leaseUntil?: number; reservedCents?: number; config?: LiveModelConfig };
     if (admitted?.admitted !== true || (runtime.runpod && admitted.reservedCents !== LIVE_LIMITS.runpodReservationCents)) {
       throw new GatewayError(503, 'gateway_unavailable', 'Could not confirm the live demo allowance.');
     }
@@ -332,7 +341,13 @@ export async function handleLiveRequest(request: Request, env: GatewayEnv, depen
       return json(modelAnswer(result, input!, admitted.config!));
     } catch (error) {
       if (error instanceof GatewayError && upstreamCompleted) throw error;
-      throw new GatewayError(504, 'model_timeout', 'The model did not finish in time. Please wait before trying again.', Math.ceil(LIVE_LIMITS.admissionLeaseMs / 1000));
+      // The lease started at admission, not when the upstream wait ended.
+      const remaining = admitted.leaseUntil === undefined ? LIVE_LIMITS.admissionLeaseMs : admitted.leaseUntil - Date.now();
+      const retry = Math.max(0, Math.ceil(remaining / 1000));
+      if (error instanceof RunPodQueueTimeout) {
+        throw new GatewayError(504, 'runpod_queue_timeout', 'RunPod last reported this request in the queue.', retry);
+      }
+      throw new GatewayError(504, 'model_timeout', 'The model did not finish in time. Please wait before trying again.', retry);
     } finally {
       // On disconnect/timeout there may still be a GPU call. Retain the durable lease; never retry it.
       if (upstreamCompleted) await limiter(env, 'finish', { request_id: raw.request_id, ...(resultConfig ? { config: resultConfig } : {}) });
@@ -437,7 +452,7 @@ export class LiveAdmission {
     ledger.lastIP[input.ip] = now;
     ledger.active = { request_id: input.request_id, until: now + LIVE_LIMITS.admissionLeaseMs };
     await this.state.storage.put('ledger', ledger);
-    return json({ admitted: true, ...(input.runpod === true ? { reservedCents: LIVE_LIMITS.runpodReservationCents } : {}),
+    return json({ admitted: true, leaseUntil: ledger.active.until, ...(input.runpod === true ? { reservedCents: LIVE_LIMITS.runpodReservationCents } : {}),
       ...(kind === 'generate' ? { config: ledger.config!.value } : {}) });
   }
 }
